@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import { useGameStore } from '../store/game';
+import { useGameStore, type RecordTab } from '../store/game';
 import {
   ALL_POSITIONS,
   EVENT_TYPE_TEXT,
@@ -9,17 +9,37 @@ import {
   seatName,
   teamOf,
   type GameEventType,
+  type Position,
 } from '../models/game';
-import { KEY_CARD_NAMES, cardLabel } from '../models/card';
-import PlayingCard from './PlayingCard.vue';
+import {
+  KEY_CARD_NAMES,
+  cardLabel,
+  getSuit,
+  isRedSuit,
+  isScoringCard,
+  rankName,
+  type SuitIndex,
+} from '../models/card';
+import { sortHand } from '../core/rules';
 
-const props = defineProps<{ modelValue: boolean }>();
+const props = withDefaults(
+  defineProps<{
+    modelValue: boolean;
+    /** 打开时定位到 dealHistory 的哪一副；为空则停留在最新一副 */
+    initialDealIndex?: number | null;
+    /** 打开时显示的页签 */
+    initialTab?: RecordTab;
+  }>(),
+  {
+    initialDealIndex: null,
+    initialTab: 'events',
+  },
+);
 const emit = defineEmits<{ (e: 'update:modelValue', value: boolean): void }>();
 
 const store = useGameStore();
 const activeTab = ref<'events' | 'replay'>('events');
 const selectedDeal = ref(0);
-const trickIndex = ref(0);
 const showAllEvents = ref(false);
 
 /** 关键事件（默认隐藏逐张出牌与逐墩事件，避免长盘记录过长） */
@@ -39,25 +59,127 @@ watch(
   },
 );
 
+function selectDeal(index: number | null): void {
+  if (index !== null && index >= 0 && index < store.dealHistory.length) {
+    selectedDeal.value = index;
+  } else if (store.dealHistory.length > 0) {
+    selectedDeal.value = store.dealHistory.length - 1;
+  } else {
+    selectedDeal.value = 0;
+  }
+}
+
 watch(
   () => props.modelValue,
   (visible) => {
     if (!visible) return;
-    activeTab.value = 'events';
-    if (store.dealHistory.length > 0) selectedDeal.value = store.dealHistory.length - 1;
-    trickIndex.value = 0;
+    activeTab.value = props.initialTab;
+    selectDeal(props.initialDealIndex);
+  },
+);
+
+// 从盘终页连续点击不同副牌时，弹窗已打开也要切换目标。
+watch(
+  () => props.initialDealIndex,
+  (index) => {
+    if (!props.modelValue) return;
+    selectDeal(index);
   },
 );
 
 watch(
-  () => selectedDeal.value,
-  () => {
-    trickIndex.value = 0;
+  () => props.initialTab,
+  (tab) => {
+    if (props.modelValue) activeTab.value = tab;
   },
 );
 
 const currentDeal = computed(() => store.dealHistory[selectedDeal.value] ?? null);
-const currentTrick = computed(() => currentDeal.value?.tricks[trickIndex.value] ?? null);
+
+const SUIT_ROWS: Array<{ suit: SuitIndex; label: string; red: boolean }> = [
+  { suit: 3, label: '♠', red: false },
+  { suit: 2, label: '♥', red: true },
+  { suit: 0, label: '♣', red: false },
+  { suit: 1, label: '♦', red: true },
+];
+
+/** 四家手牌固定列：北、西、南、东。 */
+const HAND_COLUMNS: Position[] = ['N', 'W', 'S', 'E'];
+
+/**
+ * 出牌记录表头：北、西、南、东、北、西、南。
+ *
+ * 表头覆盖从任一座位领出时的完整四张出牌窗口；每墩从领出座位对应的列开始，
+ * 按实际出牌顺序向右占位，未使用的位置留空。
+ */
+const PLAY_COLUMNS: Position[] = ['N', 'W', 'S', 'E', 'N', 'W', 'S'];
+
+interface PlayRowCell {
+  position: Position;
+  card: number | null;
+}
+
+interface PlayRow {
+  index: number;
+  winner: Position | null;
+  points: number;
+  cells: PlayRowCell[];
+}
+
+/** 四家原始手牌，按花色分组展示；复盘只读取结算后写入的记录。 */
+const sortedHands = computed<Record<Position, number[]>>(() => {
+  const result = {} as Record<Position, number[]>;
+  for (const pos of ALL_POSITIONS) {
+    result[pos] = sortHand(currentDeal.value?.originalHands?.[pos] ?? []);
+  }
+  return result;
+});
+
+function cardsOf(pos: Position, suit: SuitIndex): number[] {
+  return sortedHands.value[pos].filter((card) => getSuit(card) === suit);
+}
+
+/** 本副已亮出的关键牌集合，用于在四家手牌中反白标识。 */
+const litCardSet = computed(() => new Set(currentDeal.value?.litCards ?? []));
+
+function isLitCard(card: number): boolean {
+  return litCardSet.value.has(card);
+}
+
+/** 本副收牌只展示参与计分的牌（红桃、猪、羊、变压器），与牌桌上的收牌区一致。 */
+function collectedScoringCards(pos: Position): number[] {
+  return sortHand((currentDeal.value?.collected[pos] ?? []).filter(isScoringCard));
+}
+
+/** 每墩按领出座位在表头中的位置展开，按实际出牌顺序占位，空位留空。 */
+const playRows = computed<PlayRow[]>(() => {
+  const deal = currentDeal.value;
+  if (!deal) return [];
+  return deal.tricks.map((trick, index) => {
+    const start = Math.max(0, PLAY_COLUMNS.indexOf(trick.leader));
+    const cells: PlayRowCell[] = PLAY_COLUMNS.map((position) => ({ position, card: null }));
+    trick.plays.forEach((play, playIndex) => {
+      const column = start + playIndex;
+      if (column < cells.length) {
+        cells[column] = { position: PLAY_COLUMNS[column], card: play.card };
+      }
+    });
+    return {
+      index,
+      winner: trick.winner,
+      points: trick.points,
+      cells,
+    };
+  });
+});
+
+function cardText(card: number | null): string {
+  return card === null ? '' : cardLabel(card);
+}
+
+function cardIsRed(card: number | null): boolean {
+  return card !== null && isRedSuit(getSuit(card));
+}
 
 const dealOptions = computed(() =>
   store.dealHistory.map((record, index) => ({
@@ -82,22 +204,11 @@ const eventTagClass: Record<GameEventType, string> = {
   PIG_HEAD_ASSIGNED: 'tag-red',
   ROUND_COMPLETED: 'tag-gold',
   MATCH_COMPLETED: 'tag-gold',
+  HUMAN_UNDO: 'tag-gold',
 };
 
 function close(): void {
   emit('update:modelValue', false);
-}
-
-function prevTrick(): void {
-  if (trickIndex.value > 0) trickIndex.value -= 1;
-}
-function nextTrick(): void {
-  const max = (currentDeal.value?.tricks.length ?? 1) - 1;
-  if (trickIndex.value < max) trickIndex.value += 1;
-}
-
-function playFor(position: (typeof ALL_POSITIONS)[number]) {
-  return currentTrick.value?.plays.find((play) => play.position === position) ?? null;
 }
 
 function collectedPoints(position: (typeof ALL_POSITIONS)[number]): number {
@@ -146,7 +257,7 @@ function exportJson(): void {
         <el-tab-pane label="事件记录" name="events">
           <div class="event-toolbar">
             <span class="event-toolbar-note">
-              默认仅显示关键事件；亮牌提交后会记录具体牌种，暗手牌始终不记录。
+              默认仅显示关键事件；亮牌提交时只记录提交状态，揭晓后才记录具体牌种，暗手牌始终不记录。
             </span>
             <label class="event-toggle">
               <el-switch v-model="showAllEvents" size="small" />
@@ -172,7 +283,7 @@ function exportJson(): void {
 
         <el-tab-pane label="复盘" name="replay">
           <div v-if="store.dealHistory.length === 0" class="empty-note">
-            暂无已完成的副牌。完成一副牌后，这里会保留发牌种子、亮牌、逐墩出牌与结算明细，可按墩回看（提前结束时不足 13 墩）。
+            暂无已完成的副牌。完成一副牌后，这里会保留发牌种子、亮牌、四家手牌、全部出牌过程与结算明细。
           </div>
 
           <template v-else>
@@ -235,54 +346,118 @@ function exportJson(): void {
               </div>
             </div>
 
-            <div v-if="currentTrick" class="trick-replay">
-              <div class="trick-head">
-                <span class="trick-title">第 {{ trickIndex + 1 }} / {{ currentDeal?.tricks.length }} 墩</span>
-                <span v-if="currentTrick.winner" class="trick-winner">
-                  {{ seatName(currentTrick.winner) }}赢墩
-                  <template v-if="currentTrick.points !== 0">
-                    ·
-                    <span :class="scoreSignClass(currentTrick.points)">
-                      {{ formatSigned(currentTrick.points) }}
+            <div class="replay-hands">
+              <div class="replay-section-title">
+                四家手牌
+                <span class="section-note">结算后公开 · 按 ♠ ♥ ♣ ♦ 分组 · 已亮牌浅色底高亮</span>
+              </div>
+              <div class="hands-grid">
+                <article v-for="pos in HAND_COLUMNS" :key="`rhand-${pos}`" class="replay-hand">
+                  <header>
+                    <strong>{{ seatName(pos) }}</strong>
+                    <span>{{ teamOf(pos) }} 队</span>
+                  </header>
+                  <div v-for="row in SUIT_ROWS" :key="`rhand-${pos}-${row.suit}`" class="suit-line">
+                    <span class="suit" :class="{ red: row.red }">{{ row.label }}</span>
+                    <span class="hand-ranks" :class="{ red: row.red }">
+                      <span
+                        v-for="card in cardsOf(pos, row.suit)"
+                        :key="`rhand-${pos}-${card}`"
+                        class="hand-rank"
+                        :class="{ lit: isLitCard(card) }"
+                        :title="isLitCard(card) ? '已亮牌' : undefined"
+                      >{{ rankName(card) }}</span>
+                      <span v-if="cardsOf(pos, row.suit).length === 0" class="void">—</span>
                     </span>
-                    分
-                  </template>
-                </span>
-                <span class="trick-nav">
-                  <el-button size="small" :disabled="trickIndex === 0" @click="prevTrick">上一墩</el-button>
-                  <el-button
-                    size="small"
-                    :disabled="trickIndex >= (currentDeal?.tricks.length ?? 1) - 1"
-                    @click="nextTrick"
-                  >下一墩</el-button>
+                  </div>
+                </article>
+              </div>
+            </div>
+
+            <div class="play-log">
+              <div class="replay-section-title">
+                全部出牌过程
+                <span class="section-note">
+                  共 {{ currentDeal.tricks.length }} 墩 · 表头按北→西→南→东循环 · 每墩从领出座位起按出牌顺序占位，空位留空
                 </span>
               </div>
-
-              <div class="trick-plays">
-                <div v-for="pos in ALL_POSITIONS" :key="`rplay-${pos}`" class="trick-play">
-                  <span class="play-seat">{{ seatName(pos) }}<span class="mini-team">{{ teamOf(pos) }}</span></span>
-                  <template v-if="playFor(pos)">
-                    <PlayingCard :card="playFor(pos)!.card" size="lg" />
-                    <span class="play-order-text">
-                      第 {{ currentTrick.plays.findIndex((p) => p.position === pos) + 1 }} 张
-                      <span v-if="playFor(pos)!.auto" class="tag tag-red mini">超时</span>
-                      <span v-else-if="playFor(pos)!.single" class="tag tag-gray mini">唯一</span>
-                    </span>
-                  </template>
-                  <span v-else class="play-empty">未出牌</span>
+              <div v-if="currentDeal.tricks.length > 0" class="play-table">
+                <div class="play-row play-header">
+                  <span class="play-trick-no" aria-hidden="true"></span>
+                  <span
+                    v-for="(pos, columnIndex) in PLAY_COLUMNS"
+                    :key="`rhead-${columnIndex}`"
+                    class="play-cell play-seat-head"
+                  >{{ seatName(pos) }}</span>
                 </div>
-              </div>
-
-              <div class="trick-collected">
-                <span class="summary-label">本副收牌</span>
-                <div v-for="pos in ALL_POSITIONS" :key="`rcollect-${pos}`" class="collected-line">
-                  <span class="collected-seat">{{ seatName(pos) }} · {{ teamOf(pos) }}队</span>
-                  <span class="collected-cards">
-                    {{ (currentDeal?.collected[pos] ?? []).map((card) => cardLabel(card)).join(' ') || '无' }}
+                <div
+                  v-for="row in playRows"
+                  :key="`rplay-${row.index}`"
+                  class="play-row"
+                >
+                  <span class="play-trick-no">{{ row.index + 1 }}</span>
+                  <span
+                    v-for="(cell, columnIndex) in row.cells"
+                    :key="`rplay-${row.index}-${columnIndex}`"
+                    class="play-cell"
+                    :class="{ winner: cell.card !== null && row.winner === cell.position }"
+                  >
+                    <span
+                      class="play-card-text"
+                      :class="{ red: cardIsRed(cell.card) }"
+                    >{{ cardText(cell.card) }}</span>
+                    <span
+                      v-if="cell.card !== null && row.winner === cell.position && row.points !== 0"
+                      class="trick-points"
+                      :class="scoreSignClass(row.points)"
+                    >{{ formatSigned(row.points) }}</span>
                   </span>
                 </div>
               </div>
+              <p v-else class="empty-note">本副没有记录到出牌。</p>
             </div>
+
+            <div class="trick-collected">
+              <div class="trick-collected-head">
+                <span class="summary-label">本副收牌</span>
+                <span class="section-note">仅展示参与计分的牌</span>
+              </div>
+              <div v-for="pos in ALL_POSITIONS" :key="`rcollect-${pos}`" class="collected-line">
+                <span class="collected-seat">{{ seatName(pos) }} · {{ teamOf(pos) }}队</span>
+                <span class="collected-cards">
+                  <span
+                    v-for="card in collectedScoringCards(pos)"
+                    :key="`rcollect-${pos}-${card}`"
+                    class="collected-card"
+                    :class="{ red: cardIsRed(card), club: getSuit(card) === 0 }"
+                  >{{ cardLabel(card) }}</span>
+                  <span v-if="collectedScoringCards(pos).length === 0" class="void">无</span>
+                </span>
+              </div>
+            </div>
+
+            <details v-if="currentDeal.score" class="score-details">
+              <summary>
+                计分明细
+                <span class="score-details-mode">
+                  {{ currentDeal.score.official ? '正式个人分' : '满贯模拟展示分' }}
+                </span>
+              </summary>
+              <div class="score-details-grid">
+                <div v-for="pos in ALL_POSITIONS" :key="`rdetail-${pos}`" class="score-detail-row">
+                  <span class="score-detail-seat">{{ seatName(pos) }} · {{ teamOf(pos) }}队</span>
+                  <span
+                    class="score-detail-final"
+                    :class="scoreSignClass(currentDeal.score.breakdowns[pos].final)"
+                  >
+                    {{ formatSigned(currentDeal.score.breakdowns[pos].final) }}
+                  </span>
+                  <span class="score-detail-notes">
+                    {{ currentDeal.score.breakdowns[pos].notes.join('；') || '无亮牌/全红修正' }}
+                  </span>
+                </div>
+              </div>
+            </details>
           </template>
         </el-tab-pane>
       </el-tabs>
@@ -291,7 +466,7 @@ function exportJson(): void {
     <template #footer>
       <div class="record-footer">
         <span class="footer-note">
-          记录仅包含公开信息与结算后信息；亮牌提交后记录具体牌种，其他玩家暗手牌不记录。
+          事件记录仅包含公开信息；复盘页在结算后展示四家原始手牌，其他玩家暗手牌不会在对局进行中公开。
         </span>
         <el-button type="primary" @click="close">关闭</el-button>
       </div>
@@ -459,78 +634,243 @@ function exportJson(): void {
 .person-score {
   margin-right: 10px;
 }
-.trick-replay {
+.score-details {
+  margin-bottom: 8px;
+  padding: 8px 12px;
+  border: 1px solid #e2e9df;
+  border-radius: 8px;
+  background: #fbfcf8;
+  font-size: 11px;
+}
+.score-details > summary {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  color: #3d5146;
+  font-weight: 800;
+  cursor: pointer;
+  list-style-position: inside;
+}
+.score-details-mode {
+  color: #8a9a90;
+  font-size: 10px;
+  font-weight: 500;
+}
+.score-details-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 4px 16px;
+  padding-top: 6px;
+}
+.score-detail-row {
+  display: grid;
+  grid-template-columns: 74px 56px minmax(0, 1fr);
+  align-items: baseline;
+  gap: 6px;
+  padding: 3px 0;
+  border-top: 1px dashed #e2e9df;
+}
+.score-detail-seat {
+  color: #5c6c62;
+  font-weight: 700;
+}
+.score-detail-final {
+  font-weight: 800;
+  text-align: right;
+}
+.score-detail-notes {
+  color: #7a8a80;
+  font-size: 10px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+.replay-hands,
+.play-log,
+.trick-collected {
   border: 1px solid #e2e9df;
   border-radius: 10px;
   padding: 10px 12px;
   background: #fbfcf8;
+  margin-bottom: 8px;
 }
-.trick-head {
+.replay-section-title {
   display: flex;
-  align-items: center;
-  gap: 12px;
+  align-items: baseline;
+  gap: 8px;
   flex-wrap: wrap;
-  padding-bottom: 6px;
-  border-bottom: 1px dashed #dde5da;
-}
-.trick-title {
   color: #23382c;
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 800;
+  margin-bottom: 8px;
 }
-.trick-winner {
-  color: #8a5a00;
-  font-size: 12px;
-  font-weight: 700;
+.section-note {
+  color: #8a9a90;
+  font-size: 10px;
+  font-weight: 500;
 }
-.trick-nav {
-  margin-left: auto;
-}
-.trick-plays {
+.hands-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
-  padding: 10px 0;
 }
-.trick-play {
+.replay-hand {
+  border: 1px solid #dfe7e2;
+  border-radius: 8px;
+  padding: 6px 8px;
+  background: #fff;
+}
+.replay-hand header {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  margin-bottom: 3px;
+  color: #14563a;
+}
+.replay-hand header span {
+  color: #7b897f;
+  font-size: 10px;
+}
+.suit-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-height: 24px;
+}
+.suit-line .suit {
+  width: 16px;
+  flex: none;
+  text-align: center;
+  font-size: 16px;
+  line-height: 1.5;
+}
+.suit-line .suit.red {
+  color: #c0392b;
+}
+.hand-ranks {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  min-width: 0;
+}
+.hand-rank {
+  color: #23382c;
+  font-size: 18px;
+  font-weight: 800;
+  line-height: 1.35;
+}
+.hand-ranks.red .hand-rank {
+  color: #c0392b;
+}
+/* 已亮牌与出牌过程中的获胜牌一致：浅色底 + 浅金框，保留牌面原本的红黑颜色 */
+.hand-rank.lit {
+  padding: 0 4px;
+  border-radius: 4px;
+  background: #fff8e2;
+  box-shadow: inset 0 0 0 1px #e8c96a;
+}
+.void {
+  color: #a6b1aa;
+  font-size: 12px;
+}
+.play-table {
   display: flex;
   flex-direction: column;
-  align-items: center;
-  gap: 3px;
-  padding: 6px;
-  border-radius: 8px;
-  background: #f4f6f1;
-  border: 1px solid #e2e9df;
+  gap: 2px;
+  max-height: 420px;
+  overflow-y: auto;
 }
-.play-seat {
-  color: #3d5146;
+.play-row {
+  display: grid;
+  grid-template-columns: 28px repeat(7, minmax(0, 1fr));
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: #f4f6f1;
+  font-size: 11px;
+}
+.play-row:nth-child(even) {
+  background: #fbfcf8;
+}
+.play-row.play-header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: #eaf1e6;
+  color: #5c6c62;
   font-size: 11px;
   font-weight: 800;
 }
-.mini-team {
-  margin-left: 2px;
-  color: #9aa89f;
+.play-trick-no {
+  color: #7b897f;
+  font-weight: 700;
+  text-align: center;
+}
+.play-cell {
+  display: flex;
+  align-items: baseline;
+  justify-content: center;
+  gap: 3px;
+  min-width: 0;
+  padding: 2px 4px;
+  border-radius: 5px;
+}
+.play-seat-head {
+  color: #5c6c62;
+  font-size: 12px;
+  font-weight: 800;
+}
+.play-card-text {
+  color: #23382c;
+  font-size: 18px;
+  font-weight: 800;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.play-card-text.red {
+  color: #c0392b;
+}
+.play-cell.winner {
+  background: #fff8e2;
+  box-shadow: inset 0 0 0 1px #e8c96a;
+}
+.trick-points {
   font-size: 9px;
-}
-.play-order-text {
-  color: #7a8a80;
-  font-size: 10px;
-}
-.play-empty {
-  color: #b0bcb4;
-  font-size: 11px;
+  font-weight: 800;
 }
 .trick-collected {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding-top: 6px;
-  border-top: 1px dashed #dde5da;
+}
+.trick-collected-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 2px;
+}
+@media (max-width: 720px) {
+  .hands-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .play-row {
+    gap: 2px;
+    padding: 2px 4px;
+  }
+  .play-card-text {
+    font-size: 15px;
+  }
+  .play-seat-head {
+    font-size: 11px;
+  }
 }
 .collected-line {
   display: flex;
+  align-items: baseline;
   gap: 8px;
-  font-size: 10px;
+  font-size: 11px;
 }
 .collected-seat {
   width: 72px;
@@ -538,9 +878,25 @@ function exportJson(): void {
   color: #7a8a80;
   font-weight: 700;
 }
+/* 收牌牌面缩放得比记录正文更大，逐张使用原牌对应的红/黑/蓝黑色 */
 .collected-cards {
-  color: #3d5146;
-  word-break: break-all;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+  min-width: 0;
+  font-size: 16px;
+  font-weight: 800;
+  line-height: 1.35;
+}
+.collected-card {
+  color: #101010;
+}
+.collected-card.red {
+  color: #c51f2a;
+}
+.collected-card.club {
+  color: var(--club-ink);
 }
 .record-footer {
   display: flex;

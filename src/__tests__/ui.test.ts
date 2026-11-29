@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mount } from '@vue/test-utils';
+import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import ElementPlus from 'element-plus';
 import { nextTick } from 'vue';
@@ -7,9 +7,10 @@ import App from '../App.vue';
 import Hand from '../components/Hand.vue';
 import LitArea from '../components/LitArea.vue';
 import { useGameStore } from '../store/game';
-import { HEART_A, PIG, SHEEP, TRANSFORMER, getCard, getSuit, isKeyCard, isScoringCard } from '../models/card';
+import { HEART_A, PIG, SHEEP, TRANSFORMER, cardLabel, getCard, getSuit, isKeyCard, isScoringCard } from '../models/card';
 import { ALL_POSITIONS, formatSigned, scoreSignClass, seatName } from '../models/game';
 import { scoreDeal } from '../core/scoring';
+import { sortHand } from '../core/rules';
 import type { PlayRecommendation } from '../core/aiExplain';
 
 /** 结算弹窗中某座位的计分明细卡片 */
@@ -122,8 +123,8 @@ describe('UI 冒烟测试', () => {
   it('亮牌阶段自动弹起推荐的牌，点击可收回并再次弹起', async () => {
     const wrapper = mount(App, { global: { plugins: [ElementPlus] } });
     const store = useGameStore();
-    // 种子 7：南家首副持 ♠Q，按 V1.0 规则会推荐亮猪
-    store.startMatch(5, 7);
+    // 种子 11：南家首副在 V2.0 默认采样下会推荐亮羊
+    store.startMatch(5, 11);
     vi.advanceTimersByTime(2000);
     await nextTick();
 
@@ -144,7 +145,7 @@ describe('UI 冒烟测试', () => {
     wrapper.unmount();
   });
 
-  it('亮牌提交后在座位旁立即以正面公开', async () => {
+  it('亮牌阶段四家全部提交前不公开亮牌，全部提交后统一展示', async () => {
     const wrapper = mount(App, { global: { plugins: [ElementPlus] } });
     const store = useGameStore();
     store.startMatch(5, 424242);
@@ -157,8 +158,23 @@ describe('UI 冒烟测试', () => {
     store.submitHumanLight([keyCard!]);
     await nextTick();
 
-    // 仍处于亮牌阶段，但已提交的亮牌应已经正面公开
+    // 南家已提交，但仍有玩家未完成亮牌：任何亮牌都不公开
     expect(store.phase).toBe('lighting');
+    expect(store.deal!.submitted.S).toBe(true);
+    expect(ALL_POSITIONS.every((pos) => store.deal!.submitted[pos])).toBe(false);
+    expect(wrapper.find('.south-area .lit-cards .playing-card').exists()).toBe(false);
+    // 提交进度面板只显示“已提交”，不显示亮/不亮或张数。
+    expect(wrapper.findAll('.ls-count')).toHaveLength(0);
+    expect(wrapper.text()).not.toContain('已提交 · 不亮');
+    expect(wrapper.text()).not.toContain('已提交 · 亮');
+
+    // 等 AI 陆续提交；四家全部完成后进入揭晓并统一展示
+    for (let i = 0; i < 200 && store.phase === 'lighting'; i++) {
+      vi.advanceTimersByTime(100);
+    }
+    await nextTick();
+
+    expect(store.phase).toBe('revealing');
     const litCard = wrapper.find('.south-area .lit-cards .playing-card');
     expect(litCard.exists()).toBe(true);
     expect(litCard.attributes('data-rank')).toBeTruthy();
@@ -228,8 +244,11 @@ describe('UI 冒烟测试', () => {
     wrapper.unmount();
   });
 
-  it('结算弹窗可以渲染 ScoreBreakdown 与复盘入口', async () => {
-    const wrapper = mount(App, { global: { plugins: [ElementPlus] } });
+  it('结算弹窗可以渲染 ScoreBreakdown 并从本副直接进入复盘', async () => {
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [ElementPlus] },
+    });
     const store = useGameStore();
     store.startMatch(5, 4242);
     store.setAutoPilot(true);
@@ -240,13 +259,116 @@ describe('UI 冒烟测试', () => {
       vi.advanceTimersByTime(5000);
     }
     await nextTick();
+    await flushPromises();
     expect(store.phase).toBe('scoring');
     expect(store.deal?.score).not.toBeNull();
     expect(store.dealHistory.length).toBe(1);
 
-    // 结算弹窗内容由 Element Plus teleport 到 body，检查 store 数据与页面无异常即可
+    // 结算弹窗内容由 Element Plus teleport 到 body
     expect(wrapper.find('.table').exists()).toBe(true);
+    const replayButton = [...document.body.querySelectorAll('button')].find((button) =>
+      button.textContent?.includes('查看本副打牌过程'),
+    );
+    expect(replayButton).toBeTruthy();
+    (replayButton as HTMLElement).click();
+    await nextTick();
+    await flushPromises();
 
+    expect(store.recordVisible).toBe(true);
+    expect(store.recordTab).toBe('replay');
+    expect(store.recordDealIndex).toBe(0);
+    expect(document.body.textContent).toContain('对局记录 · 审计与复盘');
+    expect(document.body.textContent).toContain('计分明细');
+    // 复盘页先列出四家手牌，再一次性列出全部出牌过程，不再按“下一墩”翻页。
+    const replayHands = document.body.querySelectorAll('.replay-hand');
+    expect(replayHands).toHaveLength(4);
+    for (const hand of replayHands) {
+      expect(hand.querySelectorAll('.hand-rank')).toHaveLength(13);
+    }
+    // 手牌与出牌记录均改为大字号文本，不再绘制缩小的牌面。
+    expect(document.body.querySelectorAll('.replay-hand .playing-card')).toHaveLength(0);
+    expect(document.body.querySelectorAll('.play-table .playing-card')).toHaveLength(0);
+
+    // 已亮的牌在四家手牌中以浅色底高亮标出，数量与本副亮牌数一致
+    const record = store.dealHistory[0];
+    expect(document.body.querySelectorAll('.replay-hand .hand-rank.lit')).toHaveLength(
+      record.litCards.length,
+    );
+
+    // 本副收牌只保留计分牌，与牌桌收牌区一致；每张牌单独着色
+    const collectedLines = [...document.body.querySelectorAll('.trick-collected .collected-line')];
+    expect(collectedLines).toHaveLength(4);
+    for (const line of collectedLines) {
+      const seatText = line.querySelector('.collected-seat')?.textContent ?? '';
+      const pos = ALL_POSITIONS.find((item) => seatText.includes(seatName(item)));
+      expect(pos).toBeTruthy();
+      const expected = sortHand(record.collected[pos!].filter(isScoringCard));
+      const labels = [...line.querySelectorAll('.collected-card')].map((el) =>
+        el.textContent?.trim(),
+      );
+      expect(labels).toEqual(expected.map(cardLabel));
+      if (expected.length === 0) {
+        expect(line.querySelector('.collected-cards')?.textContent?.trim()).toBe('无');
+      }
+    }
+
+    const headerText = (document.body.querySelector('.play-header')?.textContent ?? '').replace(/\s+/g, '');
+    expect(headerText).toBe('北西南东北西南');
+    const playRows = document.body.querySelectorAll('.play-row:not(.play-header)');
+    expect(playRows).toHaveLength(store.dealHistory[0].tricks.length);
+    const startIndex: Record<string, number> = { N: 0, W: 1, S: 2, E: 3 };
+    playRows.forEach((row, trickIndex) => {
+      const cells = [...row.querySelectorAll('.play-cell')];
+      expect(cells).toHaveLength(7);
+      const filled = cells
+        .map((cell, index) => (cell.textContent?.trim() ? index : -1))
+        .filter((index) => index >= 0);
+      expect(filled).toHaveLength(4);
+      expect(filled).toEqual([filled[0], filled[0] + 1, filled[0] + 2, filled[0] + 3]);
+      expect(filled[0]).toBe(startIndex[store.dealHistory[0].tricks[trickIndex].leader]);
+    });
+    expect(document.body.textContent).not.toContain('下一墩');
+
+    store.setRecordVisible(false);
+    store.returnToIdle();
+    wrapper.unmount();
+  });
+
+  it('盘终页按局列出已完成各副，点击可进入该副复盘', async () => {
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [ElementPlus] },
+    });
+    const store = useGameStore();
+    store.startMatch(5, 4242);
+    store.setAutoPilot(true);
+
+    let guard = 0;
+    while (store.phase !== 'scoring' && guard < 100) {
+      guard++;
+      vi.advanceTimersByTime(5000);
+    }
+    expect(store.dealHistory.length).toBe(1);
+
+    // 直接切到盘终态，验证盘终页的逐副入口；完整 5 局流程由 store 端到端测试覆盖
+    store.phase = 'matchEnd';
+    await nextTick();
+    await flushPromises();
+
+    expect(store.matchResultVisible).toBe(true);
+    expect(document.body.textContent).toContain('逐副复盘');
+    const chip = document.body.querySelector('.mr-deal-chip') as HTMLElement | null;
+    expect(chip).toBeTruthy();
+    expect(chip!.textContent).toContain('第 1 副');
+    chip!.click();
+    await nextTick();
+    await flushPromises();
+
+    expect(store.recordVisible).toBe(true);
+    expect(store.recordTab).toBe('replay');
+    expect(store.recordDealIndex).toBe(0);
+
+    store.setRecordVisible(false);
     store.returnToIdle();
     wrapper.unmount();
   });
@@ -510,10 +632,9 @@ describe('UI 冒烟测试', () => {
     store.startMatch(5, 12);
     vi.advanceTimersByTime(2000);
 
-    for (const card of [...(store.deal?.hands.S ?? [])].filter(isKeyCard)) {
-      store.toggleHumanLight(card);
-    }
-    store.submitHumanLight();
+    const keyCards = [...(store.deal?.hands.S ?? [])].filter(isKeyCard);
+    expect(keyCards.length).toBeGreaterThan(0);
+    store.submitHumanLight(keyCards);
     for (let i = 0; i < 200 && store.phase !== 'playing'; i++) {
       vi.advanceTimersByTime(100);
     }

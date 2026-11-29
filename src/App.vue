@@ -9,11 +9,12 @@ import MatchResultDialog from './components/MatchResultDialog.vue';
 import RulesDialog from './components/RulesDialog.vue';
 import LightRuleDialog from './components/LightRuleDialog.vue';
 import RecordDialog from './components/RecordDialog.vue';
+import PersonalLibraryDialog from './components/PersonalLibraryDialog.vue';
+import SituationDialog from './components/SituationDialog.vue';
 
 const store = useGameStore();
 const rulesVisible = ref(false);
 const lightRulesVisible = ref(false);
-const recordVisible = ref(false);
 
 const phaseLabel = computed(
   () =>
@@ -70,7 +71,17 @@ function onAutoPilot(value: boolean): void {
         <span>托管南家</span>
       </label>
 
-      <el-button :disabled="store.phase === 'idle'" @click="recordVisible = true">记录</el-button>
+      <el-button
+        v-if="store.canUndoHumanPlay"
+        size="small"
+        :title="`可回退 ${store.undoStepsRemaining} 步，直至本副最初状态`"
+        @click="store.undoHumanPlay()"
+      >
+        悔牌{{ store.undoStepsRemaining > 1 ? `（${store.undoStepsRemaining}）` : '' }}
+      </el-button>
+      <el-button :disabled="store.phase === 'idle'" @click="store.openRecord()">记录</el-button>
+      <el-button :disabled="store.phase === 'idle' || !store.deal" @click="store.openSituation()">牌情</el-button>
+      <el-button @click="store.openPersonalLibrary()">学习库</el-button>
       <el-button @click="lightRulesVisible = true">亮牌规则</el-button>
       <el-button @click="rulesVisible = true">规则</el-button>
       <el-button type="primary" @click="onNewMatch">返回首页</el-button>
@@ -85,7 +96,17 @@ function onAutoPilot(value: boolean): void {
     <MatchResultDialog />
     <RulesDialog v-model="rulesVisible" />
     <LightRuleDialog v-model="lightRulesVisible" />
-    <RecordDialog v-model="recordVisible" />
+    <RecordDialog
+      :model-value="store.recordVisible"
+      :initial-deal-index="store.recordDealIndex"
+      :initial-tab="store.recordTab"
+      @update:model-value="store.setRecordVisible"
+    />
+    <PersonalLibraryDialog
+      :model-value="store.personalLibraryVisible"
+      @update:model-value="store.setPersonalLibraryVisible"
+    />
+    <SituationDialog />
   </div>
 </template>
 

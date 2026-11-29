@@ -582,7 +582,6 @@ function start(): void {
   font-size: 10px;
   line-height: 1.5;
 }
-
 .seat-list {
   display: flex;
   flex-direction: column;

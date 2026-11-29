@@ -77,7 +77,6 @@ export interface PlayObservation {
     index: number;
     leader: Position;
     openingDeal: boolean;
-    seed: number;
   };
 
   /** 采样/随机种子；固定观察 + 固定种子 → 固定出牌 */
@@ -217,8 +216,14 @@ export function buildPlayObservation(input: BuildPlayObservationInput): PlayObse
       index: deal.index,
       leader: deal.leader,
       openingDeal: deal.openingDeal,
-      seed: deal.seed,
     },
-    samplingSeed: hashSeed(deal.seed, deal.index, deal.tricks.length, self.charCodeAt(0)),
+    // 采样/平局种子只由公开局内进度派生：不掺入发牌种子，避免通过
+    // 32 位种子反推整副隐藏手牌。相同公开观察必须得到相同种子。
+    samplingSeed: hashSeed(
+      deal.index,
+      deal.tricks.length,
+      deal.currentTrick.plays.length,
+      self.charCodeAt(0),
+    ),
   };
 }

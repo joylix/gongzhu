@@ -1,7 +1,7 @@
 /**
  * 亮牌规则注册表：支持运行时热插拔。
  *
- * - 默认加载内置 V1.0；
+ * - 默认加载内置 V2.0；
  * - 管理员应用新规则后立即替换内存中的激活规则，并持久化到 localStorage；
  * - 决策引擎每次调用都会读取当前激活规则，因此无需重启或刷新页面。
  */
@@ -22,7 +22,7 @@ export interface LightRuleRuntime {
   activatedAt: string | null;
 }
 
-const STORAGE_KEY = 'gongzhu.light-rule.v1';
+const STORAGE_KEY = 'gongzhu.light-rule.v2';
 
 function canUseStorage(): boolean {
   try {
@@ -86,7 +86,7 @@ export function activateLightRule(input: string | unknown): LightRuleConfig {
   return config;
 }
 
-/** 恢复内置 V1.0 规则，并清除本地持久化。 */
+/** 恢复内置 V2.0 规则，并清除本地持久化。 */
 export function resetLightRuleRegistry(): LightRuleConfig {
   if (canUseStorage()) {
     try {

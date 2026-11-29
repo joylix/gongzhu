@@ -126,8 +126,8 @@ function close(): void {
 
       <p class="lr-tip">
         本面板仅面向系统管理员。规则严格对应
-        <code>docs/拱猪亮牌规则_V1.0.md</code> 第 10 节参数；应用后立即替换内存中的激活规则，
-        无需刷新页面。未填写的字段自动沿用内置 V1.0 默认值。
+        <code>docs/拱猪亮牌规则_V2.0.md</code> 的 A→E 参数；应用后立即替换内存中的激活规则，
+        无需刷新页面。未填写的字段自动沿用内置 V2.0 默认值。
       </p>
 
       <div v-if="error" class="lr-alert lr-error">{{ error }}</div>
@@ -158,7 +158,8 @@ function close(): void {
           <li><code>module_a</code>：相对分值基准概率与分支目标值。</li>
           <li><code>module_b</code>：张数、牌点、控牌、单张黑桃、零风险变压器、短套结构奖励（<code>shape_bonus</code>）。</li>
           <li><code>module_c</code>：满贯修正；默认关闭，启用时需提供可复现估算器。</li>
-          <li><code>module_d</code>：阈值、单局上限、互斥系数。</li>
+          <li><code>module_d</code>：阈值、单局上限、互斥系数；<code>post_adjust</code> 为默认关闭的反事实修正（补亮羊/撤销变压器/长红桃补亮 ♥A）。</li>
+          <li><code>module_e</code>：V2.0 绝对分与手牌结构实战规则；<code>score</code> 为绝对分阈值，<code>profile</code> 为控牌/脱手/中间张口径，<code>hA/sheep/trans/pig</code> 为各牌种的否决、结构强制与牌型下限。设为 <code>enabled: false</code> 可回归 V1.0。</li>
           <li><code>sampling.mode</code>：<code>random</code> 可复现随机采样；<code>threshold</code> 达到阈值即亮。</li>
           <li><code>game</code>：规则附带的默认对局参数；实际读秒与第四张自动亮仍以开始页设置为准。</li>
         </ul>

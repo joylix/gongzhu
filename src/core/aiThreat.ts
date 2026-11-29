@@ -445,6 +445,19 @@ export function estimateTrickWinnerProbabilities(
   let dist: Record<Position, number> = { S: 0, E: 0, N: 0, W: 0 };
   dist[best.position] = 1;
 
+  // 已经出过牌、但手中仍留有“已亮未打”大牌的座位，本墩不可能再打出这张牌。
+  // 这些已知归属的牌必须从“未知未见牌”池中剔除，否则会把“南家 ♥K 明明是
+  // 本墩最大牌”误判成西家仍可能持 ♥A，从而错失把羊喂给同伴的时机。
+  const remainingSet = new Set(remaining);
+  const eligibleUnseen = knowledge.unseen.filter((card) => {
+    const holder = knowledge.knownHolders.get(card);
+    return holder === undefined || remainingSet.has(holder);
+  });
+  const total = eligibleUnseen.length;
+  const higherBySuit = eligibleUnseen.filter(
+    (card) => getSuit(card) === leadSuit && getRank(card) > getRank(best.card),
+  ).length;
+
   for (const pos of remaining) {
     let beat = 0;
     if (!knowledge.voids[pos][leadSuit]) {
@@ -455,15 +468,15 @@ export function estimateTrickWinnerProbabilities(
           ? 0.92
           : 0;
       } else {
-        const total = knowledge.unseen.length;
-        const higher = knowledge.unseen.filter(
-          (card) => getSuit(card) === leadSuit && getRank(card) > getRank(best.card),
-        ).length;
         const known = knownHigherCountFor(pos, best.card, knowledge);
-        const base = higher > 0
-          ? hypergeometricAtLeastOne(total, higher, knowledge.handSizes[pos])
+        const base = higherBySuit > 0
+          ? hypergeometricAtLeastOne(total, higherBySuit, knowledge.handSizes[pos])
           : 0;
         beat = clamp(base + known * 0.35, 0, 0.95) * 0.78;
+        // 该家跟出过这一门的 2，通常说明已经打完；仍能压住的概率按软缺门
+        // 置信度衰减，但保留少量“其实还有牌”的可能。
+        const soft = knowledge.softVoidConfidence[pos][leadSuit];
+        if (soft > 0) beat *= 1 - soft;
       }
     }
 
@@ -523,6 +536,26 @@ function seatSubtotalEstimate(
   if (pAllRed > 0.3) futureHearts += pAllRed * 220;
   subtotal += futureHearts;
   return subtotal;
+}
+
+/**
+ * 在“该家确定收下变压器”的条件下，变压器最终为负向放大的概率。
+ *
+ * `SeatThreat.pTransformerNegative` 是“该家会收变”与“收变后为负”的联合概率；
+ * 当变压器已经进入当前墩、且某家是当前赢家时，收变概率已经是 1，不能再拿
+ * 联合概率去除以本墩开始前的 pTransformer。那样会在“自己手里有更大同花色牌”
+ * 时被威胁模型提前假设成“自己会压过搭档”，从而低估搭档收变的负向风险。
+ */
+export function transformerNegativeLikelihood(
+  subtotalEstimate: number,
+  transformerConfirmed: boolean,
+  pAllRed: number,
+): number {
+  if (transformerConfirmed) {
+    return subtotalEstimate < 0 ? 1 : subtotalEstimate === 0 ? 0.5 : 0;
+  }
+  const negativeLikelihood = clamp(0.5 - subtotalEstimate / 240, 0.02, 0.98);
+  return negativeLikelihood * (1 - pAllRed * 0.65);
 }
 
 function buildSeatThreat(
@@ -588,12 +621,13 @@ function buildSeatThreat(
 
   let pTransformerNegative = 0;
   if (pTransformer > 0) {
-    if (confirmed.transformer) {
-      pTransformerNegative = subtotalEstimate < 0 ? pTransformer : subtotalEstimate === 0 ? 0.5 : 0;
-    } else {
-      const negativeLikelihood = clamp(0.5 - subtotalEstimate / 240, 0.02, 0.98);
-      pTransformerNegative = pTransformer * negativeLikelihood * (1 - pAllRed * 0.65);
-    }
+    pTransformerNegative =
+      pTransformer *
+      transformerNegativeLikelihood(
+        subtotalEstimate,
+        confirmed.transformer,
+        pAllRed,
+      );
   }
 
   let bigHeartProb = 0;
@@ -743,6 +777,39 @@ export function analyzeRemainingCards(knowledge: PublicKnowledge): RemainingAnal
   };
 }
 
+/**
+ * 条件化变压器负向概率：假设 collector 收下 card 后，其变压器是否会被负向放大。
+ *
+ * `SeatThreat.pTransformerNegative` 是按“当前期望小计”算出来的。猪还没进收牌区时，
+ * 小计里只按 `pPig` 折算了期望猪分；如果收牌者现有小计为正或接近 0，就会低估
+ * “这张猪一旦落到他手里，小计转负、变压器开始负向放大”的风险。
+ * 这里把猪条件化为“一定由该家收下”，专门修正这类边际风险。
+ */
+export function conditionalTransformerNegative(
+  collector: Position,
+  card: number,
+  knowledge: PublicKnowledge,
+  seatThreat: Record<Position, SeatThreat>,
+): number {
+  const st = seatThreat[collector];
+  if (st.pTransformer <= 0) return 0;
+  if (card !== PIG) return st.pTransformerNegative;
+  if (isCollected(knowledge, PIG)) return st.pTransformerNegative;
+
+  const pigValue = knowledge.litCards.includes(PIG) ? -200 : -100;
+  // subtotalEstimate 已按 pPig 期望计入猪分；条件化为“一定收下猪”后替换这一项。
+  const subtotalIfPig = st.subtotalEstimate - st.pPig * pigValue + pigValue;
+  if (st.confirmed.transformer) {
+    return subtotalIfPig < 0
+      ? st.pTransformer
+      : subtotalIfPig === 0
+        ? 0.5 * st.pTransformer
+        : 0;
+  }
+  const negativeLikelihood = clamp(0.5 - subtotalIfPig / 240, 0.02, 0.98);
+  return st.pTransformer * negativeLikelihood * (1 - st.pAllRed * 0.65);
+}
+
 function detectModes(
   seatThreat: Record<Position, SeatThreat>,
   own: TeamThreat,
@@ -800,8 +867,18 @@ function detectModes(
   }
 
   const partnerThreat = seatThreat[knowledge.partner];
+  // 变压器已经明确在搭档手里（已收/已亮），且猪还没落地时，即便当前小计为正，
+  // 也要把“搭档收下这张猪后转负”的边际风险纳入保护模式。
+  const partnerTransformerKnown =
+    partnerThreat.confirmed.transformer ||
+    knowledge.knownHolders.get(TRANSFORMER) === knowledge.partner ||
+    partnerThreat.pTransformer >= 0.45;
+  const partnerPigRisk =
+    remaining.pigRemaining && partnerTransformerKnown
+      ? conditionalTransformerNegative(knowledge.partner, PIG, knowledge, seatThreat)
+      : 0;
   if (
-    partnerThreat.pTransformerNegative > 0.4 &&
+    (partnerThreat.pTransformerNegative > 0.4 || partnerPigRisk > 0.4) &&
     partnerThreat.pAllRed < 0.5 &&
     partnerThreat.pGrandSlam < 0.35
   ) {
@@ -854,4 +931,48 @@ export function estimateThreats(obs: PlayObservation, knowledge: PublicKnowledge
 
 export function hasMode(threat: ThreatModel, mode: ThreatMode): boolean {
   return threat.modes.includes(mode);
+}
+
+/**
+ * 当前局面的“主要矛盾”。
+ *
+ * 出牌评分里有很多并行加分项；如果不先确定主要矛盾，容易出现“既想控羊、
+ * 又想躲猪、还想保变压器”的互相抵消。这里按比赛收益的优先级给出唯一主线：
+ *
+ * 1. 敌方全红/满贯路线最紧急，必须优先破坏；
+ * 2. 同伴已经拿到变压器时，保护同伴的小计不被负分放大；
+ * 3. 己方/同伴的全红、满贯路线；
+ * 4. 羊的控制权；
+ * 5. 脱手躲猪/大红桃；
+ * 6. 普通局面。
+ *
+ * 只做策略排序，不改变概率模型本身。
+ */
+export type PrincipalConcern =
+  | 'break-opp-slam'
+  | 'break-opp-allred'
+  | 'protect-transformer'
+  | 'own-slam'
+  | 'partner-slam'
+  | 'own-allred'
+  | 'partner-allred'
+  | 'sheep-control'
+  | 'pig-evade'
+  | 'heart-a-disposal'
+  | 'normal';
+
+export function principalConcern(threat: ThreatModel): PrincipalConcern {
+  const has = (mode: ThreatMode) => threat.modes.includes(mode);
+
+  if (has('break-opp-slam')) return 'break-opp-slam';
+  if (has('break-opp-allred')) return 'break-opp-allred';
+  if (has('protect-transformer')) return 'protect-transformer';
+  if (has('own-slam')) return 'own-slam';
+  if (has('partner-slam')) return 'partner-slam';
+  if (has('own-allred')) return 'own-allred';
+  if (has('partner-allred')) return 'partner-allred';
+  if (has('sheep-contest')) return 'sheep-control';
+  if (has('pig-evade')) return 'pig-evade';
+  if (has('heart-a-disposal')) return 'heart-a-disposal';
+  return 'normal';
 }

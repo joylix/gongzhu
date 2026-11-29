@@ -7,8 +7,10 @@ import {
   resultText,
   scoreSignClass,
   teamName,
+  type DealRecord,
   type TeamOrNone,
 } from '../models/game';
+import PigHeads from './PigHeads.vue';
 
 const store = useGameStore();
 
@@ -25,6 +27,29 @@ const winnerClass = computed(() => {
   if (store.match.winner === 'B') return 'b';
   return 'draw';
 });
+
+interface RoundDealGroup {
+  roundNumber: number;
+  deals: { historyIndex: number; record: DealRecord }[];
+}
+
+/** 按局分组已完成的副牌，供盘终页逐副复盘。 */
+const roundDealGroups = computed<RoundDealGroup[]>(() => {
+  const groups: RoundDealGroup[] = [];
+  store.dealHistory.forEach((record, historyIndex) => {
+    let group = groups.find((item) => item.roundNumber === record.roundNumber);
+    if (!group) {
+      group = { roundNumber: record.roundNumber, deals: [] };
+      groups.push(group);
+    }
+    group.deals.push({ historyIndex, record });
+  });
+  return groups;
+});
+
+function openDealReplay(historyIndex: number): void {
+  store.openRecord(historyIndex, 'replay');
+}
 
 function onRestart(): void {
   store.startMatch(store.match.format);
@@ -55,13 +80,11 @@ function onLobby(): void {
         <div class="mr-total">
           <div class="mr-total-item a">
             <span>A队 · 南北</span>
-            <strong>{{ store.match.totalPigHeads.A }}</strong>
-            <em>头</em>
+            <PigHeads :count="store.match.totalPigHeads.A" size="lg" />
           </div>
           <div class="mr-total-item b">
             <span>B队 · 东西</span>
-            <strong>{{ store.match.totalPigHeads.B }}</strong>
-            <em>头</em>
+            <PigHeads :count="store.match.totalPigHeads.B" size="lg" />
           </div>
         </div>
       </div>
@@ -102,9 +125,9 @@ function onLobby(): void {
                 <span class="score-cell" :class="scoreSignClass(record.smallScores.B)">{{ formatSigned(record.smallScores.B) }}</span>
               </td>
               <td>
-                <span class="pig-a">+{{ record.newPigHeads.A }}</span>
+                <PigHeads :count="record.newPigHeads.A" />
                 /
-                <span class="pig-b">+{{ record.newPigHeads.B }}</span>
+                <PigHeads :count="record.newPigHeads.B" />
               </td>
               <td>
                 <span class="result-pill" :class="record.result.toLowerCase()">
@@ -113,11 +136,47 @@ function onLobby(): void {
               </td>
               <td class="reason-cell">{{ endReasonText(record.endReason) }}</td>
               <td>
-                {{ record.totalPigHeadsAfter.A }} / {{ record.totalPigHeadsAfter.B }}
+                <PigHeads :count="record.totalPigHeadsAfter.A" />
+                /
+                <PigHeads :count="record.totalPigHeadsAfter.B" />
               </td>
             </tr>
           </tbody>
         </table>
+      </div>
+
+      <div v-if="roundDealGroups.length" class="mr-deals">
+        <div class="mr-deals-head">
+          <h4>逐副复盘</h4>
+          <span>点击任一副，查看该副的亮牌、逐墩出牌与计分明细。</span>
+        </div>
+        <div v-for="group in roundDealGroups" :key="`mr-deals-${group.roundNumber}`" class="mr-deal-group">
+          <span class="mr-deal-round">第 {{ group.roundNumber }} 局</span>
+          <div class="mr-deal-list">
+            <button
+              v-for="deal in group.deals"
+              :key="`mr-deal-${deal.historyIndex}`"
+              type="button"
+              class="mr-deal-chip"
+              :title="`查看第 ${group.roundNumber} 局第 ${deal.record.index} 副复盘（种子 #${deal.record.seed}）`"
+              @click="openDealReplay(deal.historyIndex)"
+            >
+              <span class="mr-deal-name">第 {{ deal.record.index }} 副</span>
+              <span class="mr-deal-score">
+                A
+                <span :class="scoreSignClass(deal.record.score?.teamScores.A ?? 0)">
+                  {{ formatSigned(deal.record.score?.teamScores.A ?? 0) }}
+                </span>
+                /
+                B
+                <span :class="scoreSignClass(deal.record.score?.teamScores.B ?? 0)">
+                  {{ formatSigned(deal.record.score?.teamScores.B ?? 0) }}
+                </span>
+              </span>
+              <span class="mr-deal-lit">{{ deal.record.litCards.length }} 亮</span>
+            </button>
+          </div>
+        </div>
       </div>
 
       <div class="mr-audit">
@@ -188,16 +247,6 @@ function onLobby(): void {
 }
 .mr-total-item.b {
   border-left: 4px solid #b57a2a;
-}
-.mr-total-item strong {
-  color: #1d3b2a;
-  font-size: 26px;
-  font-weight: 900;
-  line-height: 1;
-}
-.mr-total-item em {
-  font-style: normal;
-  font-size: 10px;
 }
 
 .mr-body {
@@ -301,14 +350,6 @@ function onLobby(): void {
 .score-cell {
   font-weight: 800;
 }
-.pig-a {
-  color: #b83232;
-  font-weight: 800;
-}
-.pig-b {
-  color: #b83232;
-  font-weight: 800;
-}
 .result-pill {
   display: inline-block;
   padding: 1px 7px;
@@ -330,6 +371,84 @@ function onLobby(): void {
 }
 .reason-cell {
   color: #6b7a70;
+}
+.mr-deals {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid #dde5da;
+  border-radius: 10px;
+  background: #fbfcf8;
+}
+.mr-deals-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.mr-deals-head h4 {
+  margin: 0;
+  color: #3a4a40;
+  font-size: 13px;
+}
+.mr-deals-head span {
+  color: #8a9a90;
+  font-size: 10px;
+}
+.mr-deal-group {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.mr-deal-round {
+  flex: none;
+  width: 54px;
+  padding-top: 5px;
+  color: #5c6c62;
+  font-size: 10px;
+  font-weight: 800;
+}
+.mr-deal-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.mr-deal-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 7px;
+  padding: 4px 9px;
+  border: 1px solid #d9e2d6;
+  border-radius: 999px;
+  background: #fff;
+  color: #3d5146;
+  font: inherit;
+  font-size: 10px;
+  cursor: pointer;
+  transition:
+    border-color 0.15s ease,
+    background 0.15s ease,
+    transform 0.15s ease;
+}
+.mr-deal-chip:hover {
+  border-color: #8fb89d;
+  background: #f0f7f1;
+  transform: translateY(-1px);
+}
+.mr-deal-chip:focus-visible {
+  outline: 2px solid #2f7d57;
+  outline-offset: 2px;
+}
+.mr-deal-name {
+  font-weight: 800;
+  color: #23382c;
+}
+.mr-deal-score {
+  font-weight: 700;
+}
+.mr-deal-lit {
+  color: #8a7b4a;
 }
 .mr-audit {
   display: flex;

@@ -211,7 +211,7 @@ describe('画猪头判定（6.2 / 6.4 / 6.5）', () => {
   });
 });
 
-describe('提前结束本副判定', () => {
+describe('快速收尾判定', () => {
   function hands(partial: Partial<Record<Position, number[]>> = {}): Record<Position, number[]> {
     return { S: [], E: [], N: [], W: [], ...partial };
   }
@@ -304,7 +304,7 @@ describe('提前结束本副判定', () => {
     expect(result).toEqual({ reason: 'TOP_CARDS', reveal: true });
   });
 
-  it('全部计分牌已有归属时提前结束', () => {
+  it('全部计分牌已有归属时进入快速收尾', () => {
     const allHearts = Array.from({ length: 13 }, (_, rank) => getCard(2, rank));
     const result = evaluateDealConclusion(
       hands({ S: [getCard(0, 0)], E: [getCard(3, 0)], N: [getCard(3, 12)] }),
@@ -314,7 +314,7 @@ describe('提前结束本副判定', () => {
     expect(result).toEqual({ reason: 'ALL_SCORING_COLLECTED', reveal: false });
   });
 
-  it('剩余无分牌且不影响全红/变压器时提前结束', () => {
+  it('剩余无分牌且不影响全红/变压器时进入快速收尾', () => {
     const half = pointHearts.slice(0, 5);
     const rest = pointHearts.slice(5);
     const result = evaluateDealConclusion(
@@ -328,7 +328,7 @@ describe('提前结束本副判定', () => {
     expect(result).toEqual({ reason: 'HARMLESS_REMAINDER', reveal: false });
   });
 
-  it('全红仍可能时，不因剩余无分牌提前结束', () => {
+  it('全红仍可能时，不因剩余无分牌进入快速收尾', () => {
     const result = evaluateDealConclusion(
       hands({ S: [harmlessHearts[0]], E: [harmlessHearts[1]], N: [harmlessHearts[2]] }),
       collected({ S: [PIG, SHEEP, TRANSFORMER, ...pointHearts] }),
@@ -337,7 +337,7 @@ describe('提前结束本副判定', () => {
     expect(result).toBeNull();
   });
 
-  it('单独变压器持有者可能获得剩余红桃时，不提前结束（避免 +50 变 0）', () => {
+  it('单独变压器持有者可能获得剩余红桃时，不进入快速收尾（避免 +50 变 0）', () => {
     const half = pointHearts.slice(0, 5);
     const rest = pointHearts.slice(5);
     const result = evaluateDealConclusion(

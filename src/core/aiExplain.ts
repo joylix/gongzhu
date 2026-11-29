@@ -7,20 +7,29 @@ import {
   getRank,
   getSuit,
   isKeyCard,
+  isScoringCard,
 } from '../models/card';
 import { ALL_POSITIONS, seatName } from '../models/game';
 import type { PlayObservation } from './aiObservation';
 import { buildPublicKnowledge, type PublicKnowledge } from './aiKnowledge';
+import { buildSeatInsight, type SeatInsight } from './aiInsight';
+import { isFirstSuitLeadOpportunity, readTeamSignals } from './aiSignals';
 import {
   estimateThreats,
   hasMode,
+  principalConcern,
+  type PrincipalConcern,
   type ThreatMode,
   type ThreatModel,
 } from './aiThreat';
 import {
   isSuitMaster,
+  ordinaryMiddleFollowValue,
   rankCandidates,
+  readEndgame,
   type CandidateBreakdown,
+  type EndgameIntent,
+  type PlayScoreWeights,
 } from './aiPolicy';
 
 export interface PlayAlternative {
@@ -39,11 +48,17 @@ export interface PlayRecommendation {
   breakdown: CandidateBreakdown;
   alternatives: PlayAlternative[];
   modes: ThreatMode[];
+  /** 当前局面的唯一主线，见 principalConcern。 */
+  principalConcern: PrincipalConcern;
+  /** 当前牌情分析：关键张位置、关键张组与主要矛盾排序。 */
+  insight?: SeatInsight;
 }
 
 export interface RecommendPlayOptions {
   /** 外部指定要解释的牌（例如玩家点击“提示”后保留的选择）。 */
   preferredCard?: number;
+  /** 可选的评分线性组合权重；缺省使用默认权重。 */
+  weights?: PlayScoreWeights;
 }
 
 const SUIT_SYMBOLS = ['♣', '♦', '♥', '♠'] as const;
@@ -65,6 +80,31 @@ const MODE_REASONS: Partial<Record<ThreatMode, string>> = {
   finish: '我方接近 +1000：主动争正分，争取触发画头。',
   'high-value-endgame': '残局高价值路线：场上只剩羊/正向变压器等正分目标，尽量保留大牌去争。',
   'high-risk-endgame': '残局高风险路线：场上只剩亮猪/负向变压器等高风险牌，优先脱手大牌、保留小牌。',
+};
+
+/** 当前主要矛盾的中文说明，放在推荐理由最前面。 */
+const PRINCIPAL_CONCERN_REASONS: Record<PrincipalConcern, string> = {
+  'break-opp-slam': '当前主要矛盾：阻止对手满贯，优先打断其关键牌和红桃路线。',
+  'break-opp-allred': '当前主要矛盾：阻止对手全红，不能把红桃直接送进目标家。',
+  'protect-transformer': '当前主要矛盾：保护已拿到变压器的同伴，避免其收牌区被负分放大。',
+  'own-slam': '当前主要矛盾：我方冲满贯，关键牌和红桃优先集中给目标。',
+  'partner-slam': '当前主要矛盾：搭档冲满贯，优先喂牌并帮其挡抢。',
+  'own-allred': '当前主要矛盾：我方冲全红，红桃尽量自己收，不轻易打断。',
+  'partner-allred': '当前主要矛盾：搭档冲全红，优先把红桃喂给搭档。',
+  'sheep-control': '当前主要矛盾：争夺羊的控制权，保留方块大牌，不提前打掉 stopper。',
+  'pig-evade': '当前主要矛盾：脱手躲猪，别把黑桃负分留给自己。',
+  'heart-a-disposal': '当前主要矛盾：处理 ♥A 等大红桃，尽早封顶或垫给安全同伴。',
+  normal: '当前主要矛盾：普通局面，优先保持牌型弹性与团队配合。',
+};
+
+/** 残局读牌后的唯一行动路线说明。 */
+const ENDGAME_INTENT_REASONS: Record<Exclude<EndgameIntent, 'normal'>, string> = {
+  'collect-positive': '残局路线：场上以羊/正向变压器为主，保留控制张争抢正分，正分关键张不送给对手。',
+  'shed-negative': '残局路线：场上以猪/大红桃/负向变压器为主，优先把负分张脱手给更可能赢墩的对手。',
+  'break-opponent': '残局路线：敌方接近全红/满贯，允许吃小负分做牺牲，优先截断红桃。',
+  'protect-partner': '残局路线：搭档持有负向变压器，必要时用更大的牌接手，替搭档承担放大损失。',
+  'feed-partner': '残局路线：己方/搭档走全红/满贯，优先喂红桃和关键牌，不抢目标墩。',
+  'exploit-opponent': '残局路线：敌方变压器可能为负，主动塞猪/大红桃放大其负分。',
 };
 
 function percent(value: number): string {
@@ -171,6 +211,7 @@ function buildInference(
 function cardSpecificReasons(
   obs: PlayObservation,
   knowledge: PublicKnowledge,
+  threat: ThreatModel,
   breakdown: CandidateBreakdown,
   lateGame: boolean,
 ): string[] {
@@ -182,6 +223,8 @@ function cardSpecificReasons(
     knowledge.currentWinner !== null &&
     knowledge.currentWinner !== obs.self &&
     knowledge.currentWinner !== obs.partner;
+  const signals = readTeamSignals(obs);
+  const leadPlay = obs.currentTrick.plays[0];
 
   if (obs.legalCards.length === 1) {
     reasons.push('这是当前唯一合法牌，按跟牌/首轮限制规则必须打出。');
@@ -194,6 +237,72 @@ function cardSpecificReasons(
       );
     } else if (!breakdown.isMaster && !isKeyCard(card) && getSuit(card) !== 2) {
       reasons.push('首出小牌试探，保留大牌作为后续控制。');
+    }
+    if (
+      knowledge.tricksPlayed === 0 &&
+      knowledge.litCards.length === 0 &&
+      getSuit(card) === 3 &&
+      card !== PIG &&
+      !knowledge.ownHand.includes(PIG) &&
+      getRank(card) < 11
+    ) {
+      reasons.push('本副首墩领小黑桃拱猪：自己无猪，主动逼 ♠Q 现身，把黑桃压力交给对手。');
+    }
+
+    const litByPig = knowledge.litBy[PIG];
+    const litPigPen =
+      knowledge.litCards.includes(PIG) &&
+      knowledge.keyCards.pig.remaining &&
+      litByPig !== undefined &&
+      litByPig !== obs.self &&
+      litByPig !== obs.partner &&
+      getSuit(card) === 3 &&
+      card !== PIG &&
+      getRank(card) >= 11;
+    if (litPigPen) {
+      reasons.push('敌方亮猪：先领 ♠K/♠A 跑猪圈，卸掉会把自己和 ♠Q 绑定的控制张。');
+    }
+
+    const litByTransformer = knowledge.litBy[TRANSFORMER];
+    const litTransformerHighClub =
+      knowledge.litCards.includes(TRANSFORMER) &&
+      knowledge.keyCards.transformer.remaining &&
+      litByTransformer !== obs.partner &&
+      getSuit(card) === 0 &&
+      getRank(card) > getRank(TRANSFORMER);
+    if (litTransformerHighClub) {
+      reasons.push('敌方亮变：用大于 ♣10 的梅花把变压器逼出来，避免留在持牌人手里继续放大。');
+    }
+
+    // 变压器交接信号：只在“第一次领出梅花”时成立，避免把普通兑现也解释成约定。
+    if (isFirstSuitLeadOpportunity(obs, 0)) {
+      const rank = getRank(card);
+      if (getSuit(card) === 0 && (rank === 12 || rank === 11)) {
+        reasons.push(
+          '首次领出 ♣A/♣K：向搭档表示自己没有困难、可以接变压器；搭档持 ♣10 且更困难时可交给你。',
+        );
+      }
+      if (card === TRANSFORMER) {
+        reasons.push(
+          '首次领出 ♣10：向搭档表示希望其接走变压器，避免自己收下后被负分放大。',
+        );
+      }
+    }
+
+    const ordinaryTarget =
+      !hasMode(threat, 'own-slam') &&
+      !hasMode(threat, 'partner-slam') &&
+      !hasMode(threat, 'own-allred') &&
+      !hasMode(threat, 'partner-allred');
+    const middleRank = getRank(card);
+    if (
+      ordinaryTarget &&
+      !lateGame &&
+      !isScoringCard(card) &&
+      middleRank >= 3 &&
+      middleRank <= 8
+    ) {
+      reasons.push('常规局面优先领中间张：大牌留作控制，小牌留作安全跟牌/垫牌。');
     }
   } else {
     reasons.push(
@@ -209,6 +318,36 @@ function cardSpecificReasons(
       reasons.push('同伴已经领先本墩，跟小牌不抢，保留大牌控制后续。');
     } else if (opponentWinning && !breakdown.candidateWins) {
       reasons.push('对手当前领先，优先垫出对团队风险最低的牌。');
+    }
+
+    if (ordinaryMiddleFollowValue(card, obs, knowledge, threat) > 0) {
+      reasons.push(
+        '跟牌先出中间张：保留 K/A 控制张和 2 作为后续安全张，也避免跟 2 被误读为该花色只剩最后一张。',
+      );
+    }
+
+    // 搭档的变压器交接请求：只解释当前墩里明确出现的 ♣A/♣K 或 ♣10。
+    if (
+      leadPlay &&
+      leadPlay.position === obs.partner &&
+      getSuit(leadPlay.card) === 0
+    ) {
+      const leadRank = getRank(leadPlay.card);
+      if (
+        signals.partnerClubControlSignal &&
+        (leadRank === 12 || leadRank === 11) &&
+        card === TRANSFORMER
+      ) {
+        reasons.push('搭档用 ♣A/♣K 表示可以接变压器，跟 ♣10 把变压器交给搭档。');
+      }
+      if (
+        signals.partnerTransformerGiveawaySignal &&
+        leadPlay.card === TRANSFORMER &&
+        getSuit(card) === 0 &&
+        getRank(card) > getRank(TRANSFORMER)
+      ) {
+        reasons.push('搭档领 ♣10 请求接走变压器，用更大的梅花接手，避免留在搭档的负分小计里。');
+      }
     }
   }
 
@@ -268,14 +407,23 @@ export function recommendPlay(
 
   const knowledge = buildPublicKnowledge(obs);
   const threat = estimateThreats(obs, knowledge);
-  const ranked = rankCandidates(obs, knowledge, threat);
+  const insight = buildSeatInsight(obs, knowledge, threat);
+  const ranked = rankCandidates(obs, knowledge, threat, options.weights);
   const preferred =
     options.preferredCard !== undefined && obs.legalCards.includes(options.preferredCard)
       ? ranked.find((item) => item.card === options.preferredCard) ?? ranked[0]
       : ranked[0];
   const lateGame = obs.ownHand.length <= 5 || knowledge.tricksRemaining <= 5;
+  const concern = principalConcern(threat);
+  const endgame = readEndgame(obs, knowledge, threat);
 
-  const reasons = cardSpecificReasons(obs, knowledge, preferred, lateGame);
+  // 主要矛盾放在推荐理由最前面，避免多个并行加分项互相抵消后说不清主线。
+  // 残局再补一条唯一行动路线，说明这一手是“脱手”还是“牺牲”。
+  const reasons = [PRINCIPAL_CONCERN_REASONS[concern]];
+  if (endgame.lateGame && endgame.intent !== 'normal') {
+    reasons.push(ENDGAME_INTENT_REASONS[endgame.intent]);
+  }
+  reasons.push(...cardSpecificReasons(obs, knowledge, threat, preferred, lateGame));
 
   // 当前威胁模式只取优先级最高的两条，避免说明过长。
   for (const mode of threat.modes.slice(0, 2)) {
@@ -285,12 +433,17 @@ export function recommendPlay(
 
   const uniqueReasons = [...new Set(reasons)].slice(0, 5);
   const title = `推荐出 ${cardLabel(preferred.card)}`;
+  const inference = buildInference(obs, knowledge, threat, preferred);
+  const topConcern = insight.contradictions.find((item) => item.active);
+  const inferenceWithConcern = topConcern
+    ? `${inference}；主要矛盾：${topConcern.title}；最坏后果：${topConcern.worstCase}`
+    : inference;
 
   return {
     card: preferred.card,
     title,
     reasons: uniqueReasons,
-    inference: buildInference(obs, knowledge, threat, preferred),
+    inference: inferenceWithConcern,
     breakdown: preferred,
     alternatives: ranked
       .filter((item) => item.card !== preferred.card)
@@ -300,5 +453,7 @@ export function recommendPlay(
         gap: Math.max(0, preferred.total - item.total),
       })),
     modes: [...threat.modes],
+    principalConcern: concern,
+    insight,
   };
 }

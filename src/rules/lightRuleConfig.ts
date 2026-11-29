@@ -1,8 +1,8 @@
 /**
- * 亮牌规则 V1.0 配置模型。
+ * 亮牌规则 V2.0 配置模型。
  *
- * 字段与 `docs/拱猪亮牌规则_V1.0.md` 第 10 节保持一致（snake_case），
- * 便于管理员直接编辑 JSON、导入/导出与审计。
+ * 字段与 `docs/拱猪亮牌规则_V2.0.md` 保持一致（snake_case），并兼容
+ * V1.0 第 10 节的模块 A→D 字段；便于管理员直接编辑 JSON、导入/导出与审计。
  */
 
 export type LightFlag = 'normal' | 'gamble' | 'desperate' | 'rush';
@@ -74,10 +74,174 @@ export interface ModuleCConfig {
   weights: Record<LightFlag, Record<LightKey, [number, number]>>;
 }
 
+export interface PostAdjustConfig {
+  /**
+   * 是否在模块 A→D 采样之后应用反事实规则修正。
+   *
+   * 默认关闭，保证 V1.0 行为不变；需要时可显式开启。
+   */
+  enabled: boolean;
+  /** 方块至少多少张时补亮羊。 */
+  sheep_min_suit: number;
+  /** 梅花至少多少张时撤销已亮出的变压器。 */
+  trans_remove_min_suit: number;
+  /** 红桃至少多少张时补亮 ♥A。 */
+  hA_min_suit: number;
+  /** 修正后最多保留几张亮牌。 */
+  max_lights: number;
+}
+
+/* ------------------------------------------------------------------ *
+ * 模块 E：绝对分与手牌结构实战规则（V2.0）
+ * ------------------------------------------------------------------ */
+
+/** 绝对分阈值，全部按 S_ref 归一化到 [-1,1]。 */
+export interface ModuleEScoreConfig {
+  /** 我方“分数无忧”阈值，默认 +0.5。 */
+  me_comfortable: number;
+  /** 我方“尚未接近负分极限”阈值，默认 -0.7。 */
+  me_not_near_negative: number;
+  /** 亮猪谨慎阈值，默认 -0.75。 */
+  me_pig_caution: number;
+  /** 我方接近负分极限阈值，默认 -0.8。 */
+  me_near_negative: number;
+  /** 敌方深度负分阈值，默认 -0.85。 */
+  op_deep_negative: number;
+  /** 敌方接近负分极限阈值，默认 -0.8。 */
+  op_near_negative: number;
+  /** 敌方接近正分极限阈值，默认 +0.8。 */
+  op_near_positive: number;
+  /** 敌方正分攻击窗口阈值，默认 +0.9。 */
+  op_positive: number;
+}
+
+/** 手牌结构口径：控牌张 / 脱手张 / 中间张。 */
+export interface ModuleEProfileConfig {
+  /** 控牌张下限点数（9=J，即 J/Q/K/A）。 */
+  control_min_rank: number;
+  /** 脱手张上限点数（3=5，即 2/3/4/5）。 */
+  loose_max_rank: number;
+  /** 中间张下限点数（4=6）。 */
+  middle_min_rank: number;
+  /** 中间张上限点数（8=10）。 */
+  middle_max_rank: number;
+  /** “大牌很少”：控牌张不超过该值。 */
+  weak_control_max: number;
+  /** “很多脱手张”：脱手张不少于该值。 */
+  weak_loose_min: number;
+  /** “中间张不多”：中间张不超过该值，避免弱手与强手重叠。 */
+  weak_middle_max: number;
+  /** “大牌较多”：控牌张不少于该值。 */
+  strong_control_min: number;
+  /** “中间牌较多”：中间张不少于该值。 */
+  strong_middle_min: number;
+  /** 其他花色不超过该张数时，允许“短门无控制张”。 */
+  short_suit_max_cards: number;
+}
+
+export interface ModuleEHAConfig {
+  /** 单张 ♥A 且我方无忧时的牌型因子下限。 */
+  single_comfortable_floor: number;
+  /** 单张 ♥A 且同时持羊时的牌型因子下限。 */
+  single_with_sheep_floor: number;
+  /** HAxx/HAx 在敌方深度负分窗口的牌型因子下限。 */
+  short_kill_floor: number;
+  /** HAKQ 且其他门有大控制张时的牌型因子下限。 */
+  akq_floor: number;
+  /** HAxxx 在允许窗口的牌型因子下限。 */
+  four_hearts_floor: number;
+  /** 5 张及以上红桃的牌型因子下限。 */
+  five_plus_floor: number;
+  /** 单张 ♥A 同时持羊时是否直接推荐亮。 */
+  single_with_sheep_force: boolean;
+  /** HAxx/HAx 命中敌方深度负分窗口时是否直接亮。 */
+  short_kill_force: boolean;
+  /** HAKQJ 是否直接亮。 */
+  akqj_force: boolean;
+  /** HAKQ 是否要求其他门均为大控制张（短门可无控制）。 */
+  akq_control_gate: boolean;
+  /** 是否启用 HAxxx（4 张红桃含 A）规则。 */
+  four_hearts_enabled: boolean;
+  /** 5 张及以上红桃是否直接亮。 */
+  five_plus_force: boolean;
+  /** 我方接近负分极限时，5 张及以上红桃是否否决。 */
+  five_plus_caution_veto: boolean;
+}
+
+export interface ModuleESheepConfig {
+  /** 我方接近负分极限时，是否无论方块几张都亮羊。 */
+  our_negative_force: boolean;
+  /** 持 ♦AKQJ 时是否绝对亮羊。 */
+  akqj_force: boolean;
+  /** 5 张及以上方块时是否亮羊。 */
+  five_diamonds_force: boolean;
+  /** 敌方接近负分极限时是否否决羊。 */
+  op_negative_veto: boolean;
+  /** 敌方接近正分极限时是否否决羊。 */
+  op_positive_veto: boolean;
+  /** 4 张方块且另有单缺花色时，是否直接亮羊。 */
+  four_diamonds_short_force: boolean;
+  /** 3 张方块且另有单缺花色，或含任意两张 A/K/Q 时的牌型因子下限。 */
+  three_diamonds_short_floor: number;
+  /** 4 张方块（无论牌点）时的牌型因子下限。 */
+  four_diamonds_floor: number;
+  /** 4 张方块且含任意两张 A/K/Q 时的牌型因子下限。 */
+  four_diamonds_top_floor: number;
+  /** 我方接近负分极限时的牌型因子下限。 */
+  our_negative_floor: number;
+  /** 含任意两张 A/K/Q 时的牌型因子下限。 */
+  two_top_floor: number;
+}
+
+export interface ModuleETransConfig {
+  /** 大牌很少且脱手张很多时，是否直接亮变压器。 */
+  weak_hand_force: boolean;
+  /** 敌方接近负分极限且我方未接近时，是否直接亮变压器。 */
+  op_negative_force: boolean;
+  /** 我方接近负分极限时是否否决变压器。 */
+  our_negative_veto: boolean;
+  /** 敌方接近正分极限时是否否决变压器。 */
+  op_positive_veto: boolean;
+  /** 大牌或中间牌较多时是否否决变压器。 */
+  strong_hand_veto: boolean;
+  /** 弱手牌型因子下限。 */
+  weak_hand_floor: number;
+  /** 敌方深度负分窗口的牌型因子下限。 */
+  op_negative_floor: number;
+}
+
+export interface ModuleEPigConfig {
+  /** 大牌很少、脱手张很多且黑桃不少于 5 张时，是否直接亮猪。 */
+  weak_hand_five_force: boolean;
+  /** 敌方接近负分极限且我方未接近时，是否直接亮猪。 */
+  op_negative_force: boolean;
+  /** 我方接近负分极限时是否否决猪。 */
+  our_negative_veto: boolean;
+  /** 大牌或中间牌较多时是否否决猪。 */
+  strong_hand_veto: boolean;
+  /** 单张黑桃免窝猪是否豁免“我方负分谨慎”否决。 */
+  single_spade_exception: boolean;
+  /** 弱手牌型因子下限。 */
+  weak_hand_floor: number;
+  /** 敌方深度负分窗口的牌型因子下限。 */
+  op_negative_floor: number;
+}
+
+export interface ModuleEConfig {
+  enabled: boolean;
+  score: ModuleEScoreConfig;
+  profile: ModuleEProfileConfig;
+  hA: ModuleEHAConfig;
+  sheep: ModuleESheepConfig;
+  trans: ModuleETransConfig;
+  pig: ModuleEPigConfig;
+}
+
 export interface ModuleDConfig {
   threshold: Record<LightFlag, LightKeyValues>;
   n_max: FlagValues;
   mutex: Record<string, FlagValues>;
+  post_adjust: PostAdjustConfig;
 }
 
 export interface SamplingConfig {
@@ -99,16 +263,18 @@ export interface LightRuleConfig {
   module_b: ModuleBConfig;
   module_c: ModuleCConfig;
   module_d: ModuleDConfig;
+  module_e: ModuleEConfig;
   sampling: SamplingConfig;
   game: LightGameConfig;
 }
 
 export const DEFAULT_LIGHT_RULE: LightRuleConfig = {
   meta: {
-    version: '1.0',
+    version: '2.0',
     s_ref: 1000,
-    name: '拱猪亮牌规则 V1.0',
-    description: 'A→B→C→D 分层：相对分值、牌型修正、满贯修正（默认关闭）、综合互斥与采样。',
+    name: '拱猪亮牌规则 V2.0',
+    description:
+      'A→B→C→D 概率基线 + E 绝对分与手牌结构实战规则：安全否决优先，结构强制次之，其余仍按相对分差概率采样。',
   },
   branches: {
     desperate_threshold: -0.6,
@@ -198,6 +364,84 @@ export const DEFAULT_LIGHT_RULE: LightRuleConfig = {
       'sheep+trans': { normal: 0.85, gamble: 0.88, desperate: 0.92, rush: 0.95 },
       three_plus: { normal: 0.35, gamble: 0.5, desperate: 0.75, rush: 0.3 },
     },
+    post_adjust: {
+      enabled: false,
+      sheep_min_suit: 2,
+      trans_remove_min_suit: 2,
+      hA_min_suit: 4,
+      max_lights: 3,
+    },
+  },
+  module_e: {
+    enabled: true,
+    score: {
+      me_comfortable: 0.5,
+      me_not_near_negative: -0.7,
+      me_pig_caution: -0.75,
+      me_near_negative: -0.8,
+      op_deep_negative: -0.85,
+      op_near_negative: -0.8,
+      op_near_positive: 0.8,
+      op_positive: 0.9,
+    },
+    profile: {
+      control_min_rank: 9,
+      loose_max_rank: 3,
+      middle_min_rank: 4,
+      middle_max_rank: 8,
+      weak_control_max: 2,
+      weak_loose_min: 5,
+      weak_middle_max: 4,
+      strong_control_min: 4,
+      strong_middle_min: 5,
+      short_suit_max_cards: 2,
+    },
+    hA: {
+      single_comfortable_floor: 1.2,
+      single_with_sheep_floor: 2.0,
+      short_kill_floor: 2.0,
+      akq_floor: 1.8,
+      four_hearts_floor: 3.0,
+      five_plus_floor: 2.2,
+      single_with_sheep_force: true,
+      short_kill_force: true,
+      akqj_force: true,
+      akq_control_gate: true,
+      four_hearts_enabled: true,
+      five_plus_force: true,
+      five_plus_caution_veto: true,
+    },
+    sheep: {
+      our_negative_force: true,
+      akqj_force: true,
+      five_diamonds_force: true,
+      op_negative_veto: true,
+      op_positive_veto: true,
+      four_diamonds_short_force: true,
+      three_diamonds_short_floor: 1.3,
+      four_diamonds_floor: 1.2,
+      four_diamonds_top_floor: 1.6,
+      our_negative_floor: 2.2,
+      two_top_floor: 1.2,
+    },
+    trans: {
+      weak_hand_force: true,
+      op_negative_force: false,
+      our_negative_veto: true,
+      op_positive_veto: true,
+      strong_hand_veto: true,
+      weak_hand_floor: 2.2,
+      op_negative_floor: 1.8,
+    },
+    pig: {
+      weak_hand_five_force: true,
+      op_negative_force: false,
+      our_negative_veto: true,
+      strong_hand_veto: true,
+      single_spade_exception: true,
+      weak_hand_floor: 2.2,
+      op_negative_floor: 1.8,
+    },
   },
   sampling: {
     mode: 'random',
@@ -268,7 +512,7 @@ function validateCountFactors(table: Record<string, number>, path: string): void
 }
 
 /**
- * 规范化并校验一份规则。缺省字段自动回退到内置 V1.0 默认值，
+ * 规范化并校验一份规则。缺省字段自动回退到内置 V2.0 默认值，
  * 因此管理员可以只提交需要覆盖的片段。
  */
 export function normalizeLightRule(raw: unknown): LightRuleConfig {
@@ -375,6 +619,130 @@ export function normalizeLightRule(raw: unknown): LightRuleConfig {
     for (const flag of LIGHT_FLAGS) {
       numberAt(values[flag], `module_d.mutex.${pair}.${flag}`, { min: 0, max: 1 });
     }
+  }
+
+  const postAdjust = merged.module_d.post_adjust;
+  booleanAt(postAdjust.enabled, 'module_d.post_adjust.enabled');
+  for (const key of [
+    'sheep_min_suit',
+    'trans_remove_min_suit',
+    'hA_min_suit',
+  ] as const) {
+    numberAt(postAdjust[key], `module_d.post_adjust.${key}`, {
+      min: 0,
+      max: 13,
+      integer: true,
+    });
+  }
+  numberAt(postAdjust.max_lights, 'module_d.post_adjust.max_lights', {
+    min: 0,
+    max: 4,
+    integer: true,
+  });
+
+  const moduleE = merged.module_e;
+  booleanAt(moduleE.enabled, 'module_e.enabled');
+  for (const key of [
+    'me_comfortable',
+    'me_not_near_negative',
+    'me_pig_caution',
+    'me_near_negative',
+    'op_deep_negative',
+    'op_near_negative',
+    'op_near_positive',
+    'op_positive',
+  ] as const) {
+    numberAt(moduleE.score[key], `module_e.score.${key}`, { min: -1, max: 1 });
+  }
+  for (const key of [
+    'control_min_rank',
+    'loose_max_rank',
+    'middle_min_rank',
+    'middle_max_rank',
+  ] as const) {
+    numberAt(moduleE.profile[key], `module_e.profile.${key}`, {
+      min: 0,
+      max: 12,
+      integer: true,
+    });
+  }
+  for (const key of [
+    'weak_control_max',
+    'weak_loose_min',
+    'weak_middle_max',
+    'strong_control_min',
+    'strong_middle_min',
+    'short_suit_max_cards',
+  ] as const) {
+    numberAt(moduleE.profile[key], `module_e.profile.${key}`, {
+      min: 0,
+      max: 13,
+      integer: true,
+    });
+  }
+  for (const key of [
+    'single_comfortable_floor',
+    'single_with_sheep_floor',
+    'short_kill_floor',
+    'akq_floor',
+    'four_hearts_floor',
+    'five_plus_floor',
+  ] as const) {
+    numberAt(moduleE.hA[key], `module_e.hA.${key}`, { min: 0 });
+  }
+  for (const key of [
+    'single_with_sheep_force',
+    'short_kill_force',
+    'akqj_force',
+    'akq_control_gate',
+    'four_hearts_enabled',
+    'five_plus_force',
+    'five_plus_caution_veto',
+  ] as const) {
+    booleanAt(moduleE.hA[key], `module_e.hA.${key}`);
+  }
+  for (const key of [
+    'our_negative_force',
+    'akqj_force',
+    'five_diamonds_force',
+    'op_negative_veto',
+    'op_positive_veto',
+    'four_diamonds_short_force',
+  ] as const) {
+    booleanAt(moduleE.sheep[key], `module_e.sheep.${key}`);
+  }
+  for (const key of [
+    'three_diamonds_short_floor',
+    'four_diamonds_floor',
+    'four_diamonds_top_floor',
+    'our_negative_floor',
+    'two_top_floor',
+  ] as const) {
+    numberAt(moduleE.sheep[key], `module_e.sheep.${key}`, { min: 0 });
+  }
+  for (const key of [
+    'weak_hand_force',
+    'op_negative_force',
+    'our_negative_veto',
+    'op_positive_veto',
+    'strong_hand_veto',
+  ] as const) {
+    booleanAt(moduleE.trans[key], `module_e.trans.${key}`);
+  }
+  for (const key of ['weak_hand_floor', 'op_negative_floor'] as const) {
+    numberAt(moduleE.trans[key], `module_e.trans.${key}`, { min: 0 });
+  }
+  for (const key of [
+    'weak_hand_five_force',
+    'op_negative_force',
+    'our_negative_veto',
+    'strong_hand_veto',
+    'single_spade_exception',
+  ] as const) {
+    booleanAt(moduleE.pig[key], `module_e.pig.${key}`);
+  }
+  for (const key of ['weak_hand_floor', 'op_negative_floor'] as const) {
+    numberAt(moduleE.pig[key], `module_e.pig.${key}`, { min: 0 });
   }
 
   if (merged.sampling.mode !== 'random' && merged.sampling.mode !== 'threshold') {

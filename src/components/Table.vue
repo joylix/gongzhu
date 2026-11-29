@@ -2,11 +2,19 @@
 import { computed, ref, watch } from 'vue';
 import { useGameStore } from '../store/game';
 import { KEY_CARD_NAMES, isKeyCard } from '../models/card';
-import { scoreSignClass, seatName, teamOf, teamShort, type Position } from '../models/game';
+import {
+  ALL_POSITIONS,
+  scoreSignClass,
+  seatName,
+  teamOf,
+  teamShort,
+  type Position,
+} from '../models/game';
 import Hand from './Hand.vue';
 import PlayingCard from './PlayingCard.vue';
 import CollectedArea from './CollectedArea.vue';
 import LitArea from './LitArea.vue';
+import PigHeads from './PigHeads.vue';
 
 const store = useGameStore();
 
@@ -28,6 +36,16 @@ const isLighting = computed(() => store.phase === 'lighting');
 const isPlaying = computed(() => store.phase === 'playing');
 const isRevealing = computed(() => store.phase === 'revealing');
 const isDealing = computed(() => store.phase === 'dealing');
+
+/** 中央牌堆最多用 10 张牌示意；发牌过程中随剩余牌数缩短叠牌间距，让牌堆高度连续下降。 */
+const DECK_STACK_LAYERS = 10;
+const DECK_CARD_OFFSET_X = 1.5;
+const DECK_CARD_OFFSET_Y = 2.8;
+const deckRemainingRatio = computed(() => {
+  const remaining = Math.max(0, 52 - store.dealProgress);
+  return remaining / 52;
+});
+const deckCardSpreadY = computed(() => DECK_CARD_OFFSET_Y * deckRemainingRatio.value);
 
 /** 手中是否有可亮的牌；没有时系统自动跳过，不再显示提交按钮 */
 const humanCanLight = computed(() => (store.deal?.hands.S ?? []).some((card) => isKeyCard(card)));
@@ -95,11 +113,17 @@ function onCardDoubleClick(pos: Position, card: number): void {
   playCard(card);
 }
 
-/** 亮牌阶段直接展示已提交的亮牌正面；揭晓后展示最终亮牌 */
+/** 亮牌阶段四家是否全部完成提交（亮牌或不亮）；全部完成前不公开任何人的亮牌。 */
+const allLightsSubmitted = computed(() => {
+  const current = store.deal;
+  return !!current && ALL_POSITIONS.every((pos) => current.submitted[pos]);
+});
+
+/** 亮牌阶段在所有玩家提交前只显示状态，全部提交后才统一公开亮牌正面。 */
 function visibleLit(pos: Position): number[] {
   const current = store.deal;
   if (!current) return [];
-  if (isLighting.value) return current.submissions[pos];
+  if (isLighting.value) return allLightsSubmitted.value ? current.submissions[pos] : [];
   return store.seatLitCards(pos);
 }
 
@@ -120,7 +144,7 @@ const southDisplayLit = computed(() => southLit.value);
 
 function seatLightHint(pos: Position): string {
   if (!store.deal?.submitted[pos]) return '';
-  return store.deal.submissions[pos].length > 0 ? '已提交' : '已提交 · 不亮';
+  return '已提交';
 }
 
 const trickPlays = computed(() => store.deal?.currentTrick.plays ?? []);
@@ -142,6 +166,19 @@ const teamScoreText = computed(() => ({
   A: store.formatSigned(store.round.smallScores.A),
   B: store.formatSigned(store.round.smallScores.B),
 }));
+
+/** 出牌阶段左上角的紧凑牌情摘要；完整内容在“牌情”弹窗。 */
+const situation = computed(() => store.situationInsight);
+
+function compactLocation(item: {
+  confirmedHolder: Position | null;
+  topHolder: Position | null;
+  topProbability: number;
+}): string {
+  if (item.confirmedHolder) return seatName(item.confirmedHolder);
+  if (item.topHolder) return `${seatName(item.topHolder)} ${Math.round(item.topProbability * 100)}%`;
+  return '未知';
+}
 </script>
 
 <template>
@@ -168,6 +205,7 @@ const teamScoreText = computed(() => ({
         :face-down="!store.remainingRevealed"
         :active="isActive('N')"
         :clickable="false"
+        :lit-cards="store.deal?.litCards ?? []"
         :show-turn-arrow="showTurnArrow('N')"
         :play-countdown="store.playCountdownFor('N')"
       />
@@ -205,16 +243,16 @@ const teamScoreText = computed(() => ({
       </div>
       <div class="info-row">
         <span class="info-label">总猪头</span>
-        <span class="info-value score-line">
-          <span class="team-a">A {{ store.match.totalPigHeads.A }}</span>
-          <span class="team-b">B {{ store.match.totalPigHeads.B }}</span>
+        <span class="info-value score-line pig-line">
+          <span class="team-a">A <PigHeads :count="store.match.totalPigHeads.A" /></span>
+          <span class="team-b">B <PigHeads :count="store.match.totalPigHeads.B" /></span>
         </span>
       </div>
       <div class="info-row">
         <span class="info-label">本局新增</span>
-        <span class="info-value score-line">
-          <span class="team-a">A {{ store.round.newPigHeads.A }}</span>
-          <span class="team-b">B {{ store.round.newPigHeads.B }}</span>
+        <span class="info-value score-line pig-line">
+          <span class="team-a">A <PigHeads :count="store.round.newPigHeads.A" /></span>
+          <span class="team-b">B <PigHeads :count="store.round.newPigHeads.B" /></span>
         </span>
       </div>
       <div class="info-row first-lead-row">
@@ -231,6 +269,25 @@ const teamScoreText = computed(() => ({
           </span>
         </span>
       </div>
+
+      <button
+        v-if="isPlaying && situation"
+        type="button"
+        class="info-situation"
+        title="查看关键张位置概率与主要矛盾排序"
+        @click="store.openSituation()"
+      >
+        <span class="is-head">
+          <span class="is-title">牌情 · 南家视角</span>
+          <span class="is-open">详情</span>
+        </span>
+        <span class="is-keys">
+          <span v-for="item in situation.keyCards" :key="`is-key-${item.card}`" class="is-key">
+            <b>{{ item.label }}</b>{{ compactLocation(item) }}
+          </span>
+        </span>
+        <span class="is-concern">{{ situation.headline }}</span>
+      </button>
     </aside>
 
     <!-- 西家 -->
@@ -255,6 +312,7 @@ const teamScoreText = computed(() => ({
         :face-down="!store.remainingRevealed"
         :active="isActive('W')"
         :clickable="false"
+        :lit-cards="store.deal?.litCards ?? []"
         :show-turn-arrow="showTurnArrow('W')"
         :play-countdown="store.playCountdownFor('W')"
       />
@@ -275,7 +333,7 @@ const teamScoreText = computed(() => ({
           </span>
         </div>
         <div class="side-note">
-          亮牌提交后即在该座位旁正面公开；尚未提交时只显示提交状态。
+          亮牌提交期间互不公开；四家全部提交（亮牌或不亮）后统一展示亮牌正面。
         </div>
       </template>
     </aside>
@@ -285,7 +343,15 @@ const teamScoreText = computed(() => ({
       <!-- 发牌 -->
       <div v-if="isDealing" class="dealing-center">
         <div class="deck-stack" aria-hidden="true">
-          <PlayingCard v-for="i in 10" :key="`deck-${i}`" back size="lg" :style="{ transform: `translate(${i * 1.5}px, ${-i * 2}px)` }" />
+          <PlayingCard
+            v-for="i in DECK_STACK_LAYERS"
+            :key="`deck-${i}`"
+            back
+            size="lg"
+            :style="{
+              transform: `translate(${i * DECK_CARD_OFFSET_X}px, ${-i * deckCardSpreadY}px)`,
+            }"
+          />
         </div>
         <div class="deal-title">发牌中</div>
         <div class="deal-progress">
@@ -323,9 +389,6 @@ const teamScoreText = computed(() => ({
           >
             <span class="ls-name">{{ seatName(pos) }}</span>
             <span class="ls-state">{{ store.deal?.submitted[pos] ? '已提交' : (store.isAiSeat(pos) ? '思考中' : '待提交') }}</span>
-            <span class="ls-count">
-              {{ store.deal?.submitted[pos] ? `亮 ${store.deal?.submissions[pos].length} 张` : '—' }}
-            </span>
           </div>
         </div>
       </div>
@@ -398,6 +461,7 @@ const teamScoreText = computed(() => ({
         :face-down="!store.remainingRevealed"
         :active="isActive('E')"
         :clickable="false"
+        :lit-cards="store.deal?.litCards ?? []"
         :show-turn-arrow="showTurnArrow('E')"
         :play-countdown="store.playCountdownFor('E')"
       />
@@ -464,6 +528,14 @@ const teamScoreText = computed(() => ({
         class="action-bar scoring"
       >
         <span class="action-selected">本副结算完成</span>
+        <el-button
+          v-if="store.canUndoHumanPlay"
+          size="small"
+          :title="`可回退 ${store.undoStepsRemaining} 步，直至本副最初状态`"
+          @click="store.undoHumanPlay()"
+        >
+          悔牌{{ store.undoStepsRemaining > 1 ? `（${store.undoStepsRemaining}）` : '' }}
+        </el-button>
         <el-button size="small" @click="store.openDealResult()">查看结算</el-button>
         <el-button type="primary" size="small" @click="store.advanceAfterDeal()">
           {{ store.nextStepLabel }}
@@ -712,6 +784,17 @@ const teamScoreText = computed(() => ({
   display: flex;
   gap: 10px;
 }
+.pig-line {
+  flex-wrap: wrap;
+  overflow: visible;
+  row-gap: 2px;
+}
+.pig-line .team-a,
+.pig-line .team-b {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
 .team-a {
   color: #1d6b45;
 }
@@ -735,6 +818,65 @@ const teamScoreText = computed(() => ({
 .lead-chip.led {
   background: rgba(47, 125, 87, 0.14);
   color: #2f7d57;
+}
+.info-situation {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 5px;
+  padding: 6px 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(138, 107, 31, 0.45);
+  background: linear-gradient(180deg, rgba(255, 253, 246, 0.98), rgba(246, 240, 218, 0.98));
+  color: #3a3320;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.info-situation:hover {
+  border-color: #b8860b;
+  box-shadow: 0 2px 8px rgba(138, 107, 31, 0.18);
+}
+.is-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.is-title {
+  color: #8a5a00;
+  font-size: 11px;
+  font-weight: 900;
+  letter-spacing: 0.04em;
+}
+.is-open {
+  color: #2f7d57;
+  font-size: 10px;
+  font-weight: 800;
+}
+.is-keys {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 8px;
+}
+.is-key {
+  color: #5c5340;
+  font-size: 10px;
+  white-space: nowrap;
+}
+.is-key b {
+  margin-right: 3px;
+  color: #2f2a1a;
+  font-size: 11px;
+}
+.is-concern {
+  overflow: hidden;
+  color: #a33a2a;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* 右侧面板 */
@@ -910,6 +1052,7 @@ const teamScoreText = computed(() => ({
 .deck-stack :deep(.playing-card) {
   position: absolute;
   inset: 0;
+  transition: transform 0.08s linear;
 }
 .deal-title {
   color: #ffe19a;
@@ -1048,12 +1191,6 @@ const teamScoreText = computed(() => ({
   color: rgba(234, 245, 238, 0.7);
   font-size: 10px;
 }
-.ls-count {
-  color: #ffe19a;
-  font-size: 10px;
-  font-weight: 700;
-}
-
 /* 揭晓 */
 .reveal-center {
   display: flex;

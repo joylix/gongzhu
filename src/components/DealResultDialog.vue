@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useGameStore } from '../store/game';
 import { HEART_A, KEY_CARD_NAMES, KEY_CARD_SHORT, KEY_CARDS, PIG, SHEEP, TRANSFORMER, getSuit, isScoringCard } from '../models/card';
 import {
@@ -21,6 +21,7 @@ import { collectedSummary } from '../core/scoring';
 import { resolveMatch } from '../core/rules';
 import Hand from './Hand.vue';
 import PlayingCard from './PlayingCard.vue';
+import PigHeads from './PigHeads.vue';
 
 const store = useGameStore();
 
@@ -139,6 +140,33 @@ function resultClass(): string {
   if (!result.value) return '';
   return result.value.result === 'DRAW' ? 'draw' : 'decisive';
 }
+
+/** 打开本副的逐墩复盘；优先用局号+副号定位，兼容历史下标缺失。 */
+function openDealReplay(): void {
+  const current = store.deal;
+  if (!current) return;
+  const index = store.dealHistory.findIndex(
+    (record) => record.roundNumber === store.round.number && record.index === current.index,
+  );
+  store.openRecord(index >= 0 ? index : store.dealHistory.length - 1, 'replay');
+}
+
+const actionHint = ref('');
+
+watch(
+  () => store.deal?.index,
+  () => {
+    actionHint.value = '';
+  },
+);
+
+function undoLastPlay(): void {
+  actionHint.value = store.undoHumanPlay()
+    ? `已悔牌${store.undoStepsRemaining > 0 ? `，还可回退 ${store.undoStepsRemaining} 步。` : '，已回到本副最初状态。'}`
+    : store.enemyHasHuman
+      ? '敌方座位有真人玩家，本副不支持悔牌。'
+      : '当前没有可悔的南家出牌。';
+}
 </script>
 
 <template>
@@ -208,11 +236,11 @@ function resultClass(): string {
         <div class="slam-text"><strong>满贯触发</strong><span>本副普通分不参与小分累计。</span></div>
       </div>
 
-      <!-- 提前结束：说明为何未打满 13 墩 -->
+      <!-- 快速收尾：说明本副为何自动出牌到结束 -->
       <div v-if="store.earlyConclusionText" class="early-banner">
-        <div class="early-icon">止</div>
+        <div class="early-icon">快</div>
         <div class="early-text">
-          <strong>本副提前结束</strong>
+          <strong>本副进入快速收尾</strong>
           <span>{{ store.earlyConclusionText }}</span>
         </div>
       </div>
@@ -382,11 +410,13 @@ function resultClass(): string {
           <span class="tag tag-dark">{{ endReasonText(result.endReason) }}</span>
         </div>
         <div class="rb-heads">
-          <span>A队 新增猪头 <strong>+{{ result.newPigHeads.A }}</strong></span>
-          <span>B队 新增猪头 <strong>+{{ result.newPigHeads.B }}</strong></span>
+          <span>A队 新增猪头 <PigHeads :count="result.newPigHeads.A" size="md" /></span>
+          <span>B队 新增猪头 <PigHeads :count="result.newPigHeads.B" size="md" /></span>
           <span class="rb-total">
-            结算后总猪头 A {{ store.match.totalPigHeads.A + result.newPigHeads.A }} / B
-            {{ store.match.totalPigHeads.B + result.newPigHeads.B }}
+            结算后总猪头 A
+            <PigHeads :count="store.match.totalPigHeads.A + result.newPigHeads.A" />
+            / B
+            <PigHeads :count="store.match.totalPigHeads.B + result.newPigHeads.B" />
           </span>
         </div>
         <p class="rb-reason">{{ result.reason }}</p>
@@ -404,11 +434,23 @@ function resultClass(): string {
 
     <template #footer>
       <div class="dr-footer">
-        <span class="dr-footer-note">
-          <template v-if="result">本局结束，小分清零后进入下一局。</template>
-          <template v-else>小分继续累计；下一副领出权归拿到 ♠Q 的玩家。</template>
-        </span>
+        <div class="dr-footer-left">
+          <span class="dr-footer-note">
+            <template v-if="result">本局结束，小分清零后进入下一局。</template>
+            <template v-else>小分继续累计；下一副领出权归拿到 ♠Q 的玩家。</template>
+          </span>
+          <span v-if="actionHint" class="dr-action-hint">{{ actionHint }}</span>
+        </div>
         <div class="dr-footer-actions">
+          <el-button
+            v-if="store.canUndoHumanPlay"
+            size="small"
+            :title="`可回退 ${store.undoStepsRemaining} 步，直至本副最初状态`"
+            @click="undoLastPlay"
+          >
+            悔牌重打{{ store.undoStepsRemaining > 1 ? `（${store.undoStepsRemaining}）` : '' }}
+          </el-button>
+          <el-button @click="openDealReplay">查看本副打牌过程</el-button>
           <el-button @click="store.closeDealResult()">关闭</el-button>
           <el-button type="primary" size="large" @click="store.advanceAfterDeal()">
             {{ store.nextStepLabel || '下一副' }}
@@ -857,10 +899,6 @@ function resultClass(): string {
   color: #3d5146;
   font-size: 12px;
 }
-.rb-heads strong {
-  color: #b83232;
-  font-size: 15px;
-}
 .rb-total {
   color: #6b7a70;
 }
@@ -891,14 +929,27 @@ function resultClass(): string {
   justify-content: space-between;
   gap: 12px;
 }
+.dr-footer-left {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
 .dr-footer-note {
   color: #7a8a80;
   font-size: 11px;
+}
+.dr-action-hint {
+  color: #8a6a00;
+  font-size: 10px;
+  font-weight: 700;
 }
 .dr-footer-actions {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }
 
 @media (max-width: 760px) {

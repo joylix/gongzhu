@@ -15,7 +15,8 @@ import { decideLights } from '../rules/lightRuleEngine';
 import { buildPlayObservation, hashSeed, type PlayObservation } from './aiObservation';
 import { buildPublicKnowledge } from './aiKnowledge';
 import { estimateThreats } from './aiThreat';
-import { choosePolicyPlay } from './aiPolicy';
+import { type SeatInsight } from './aiInsight';
+import { choosePolicyPlay, type PlayScoreWeights } from './aiPolicy';
 
 export { recommendPlay } from './aiExplain';
 export type {
@@ -39,7 +40,7 @@ export interface LightAiInput {
   dealIndex: number;
   /** 当前已提交亮牌数量（不含自动亮） */
   litCount: number;
-  /** 发牌种子：用于规则 V1.0 的可复现采样 */
+  /** 发牌种子：用于规则 V2.0 的可复现采样 */
   seed?: number;
   /** 已公开亮牌（open 模式） */
   litCards?: number[];
@@ -48,7 +49,7 @@ export interface LightAiInput {
 }
 
 /**
- * 按《拱猪亮牌规则 V1.0》计算推荐亮牌。
+ * 按《拱猪亮牌规则 V2.0》计算推荐亮牌。
  *
  * 只读取自己的手牌与公开信息；规则来自当前激活的亮牌规则，
  * 管理员热更新后，下一次调用立即生效。
@@ -91,6 +92,16 @@ export interface PlayAiOptions {
   /** fast：概率启发式（默认）；standard/strong 预留给后续 PIMC 采样 */
   strength?: 'fast' | 'standard' | 'strong';
   seed?: number;
+  /**
+   * 可选的评分线性组合权重。
+   * 缺省使用 `DEFAULT_PLAY_SCORE_WEIGHTS`，与历史行为完全一致。
+   */
+  weights?: PlayScoreWeights;
+  /**
+   * 可选的牌情分析结果。缺省时由 `choosePlay` 基于同一公开观察即时计算。
+   * 目前只用于同分候选的主要矛盾裁决，不改变主评分。
+   */
+  insight?: SeatInsight;
 }
 
 function isPlayObservation(input: PlayAiInput | PlayObservation): input is PlayObservation {
@@ -157,7 +168,6 @@ export function observationFromLegacy(input: PlayAiInput): PlayObservation {
       index: 0,
       leader: input.currentTrick[0]?.position ?? input.position,
       openingDeal: false,
-      seed,
     },
     samplingSeed: hashSeed(seed, input.currentTrick.length, input.position.charCodeAt(0)),
   };
@@ -175,7 +185,7 @@ export function observationFromLegacy(input: PlayAiInput): PlayObservation {
  */
 export function choosePlay(
   input: PlayAiInput | PlayObservation,
-  _options: PlayAiOptions = {},
+  options: PlayAiOptions = {},
 ): number {
   const observation = isPlayObservation(input) ? input : observationFromLegacy(input);
   if (observation.legalCards.length === 0) throw new Error('没有合法出牌');
@@ -183,7 +193,7 @@ export function choosePlay(
 
   const knowledge = buildPublicKnowledge(observation);
   const threat = estimateThreats(observation, knowledge);
-  return choosePolicyPlay(observation, knowledge, threat);
+  return choosePolicyPlay(observation, knowledge, threat, options.weights, options.insight);
 }
 
 /**

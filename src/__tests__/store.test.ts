@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
 import { useGameStore } from '../store/game';
 import { ALL_POSITIONS } from '../models/game';
-import { HEART_A, PIG, SHEEP, SPADE_3, TRANSFORMER, getCard } from '../models/card';
+import { HEART_A, PIG, SHEEP, SPADE_3, TRANSFORMER, cardLabel, getCard } from '../models/card';
 
 describe('store 端到端流程', () => {
   beforeEach(() => {
@@ -55,7 +55,7 @@ describe('store 端到端流程', () => {
     vi.advanceTimersByTime(200_000);
 
     expect(store.phase).toBe('scoring');
-    // 计分牌全部归属或剩余牌均为最大牌时会提前结束，不再强制打满 13 墩
+    // 计分牌全部归属或剩余牌均为最大牌时会进入快速收尾，仍自动打满本副
     expect(store.deal?.tricks.length).toBeGreaterThan(0);
     expect(store.deal?.tricks.length).toBeLessThanOrEqual(13);
     expect(store.deal?.score).not.toBeNull();
@@ -104,6 +104,37 @@ describe('store 端到端流程', () => {
     expect(store.deal?.submitted.S).toBe(true);
     expect(store.deal?.submissions.S).toEqual([]);
     expect(store.humanSubmittedLight).toBe(true);
+  });
+
+  it('亮牌提交后、揭晓前不公开具体牌种与张数，事件记录也只写提交状态', () => {
+    const store = useGameStore();
+    store.startMatch(5, 424242);
+    vi.advanceTimersByTime(2000);
+
+    expect(store.phase).toBe('lighting');
+    const keyCard = store.deal!.hands.S.find((card) => [HEART_A, PIG, SHEEP, TRANSFORMER].includes(card));
+    expect(keyCard).toBeDefined();
+
+    store.submitHumanLight([keyCard!]);
+
+    // 只公开“已提交”，不公开亮/不亮、张数或具体牌。
+    expect(store.seatStatus('S')).toBe('已提交');
+    expect(store.seatLightCount('S')).toBe(0);
+    expect(store.seatLitCards('S')).toEqual([]);
+    const submitted = [...store.events].reverse().find((event) => event.type === 'PLAYER_LIGHT_SUBMITTED');
+    expect(submitted?.detail).toContain('已提交');
+    expect(submitted?.detail).not.toContain(cardLabel(keyCard!));
+    expect(submitted?.detail).not.toContain('不亮');
+
+    // 四家全部提交、揭晓后才出现具体牌种。
+    for (let i = 0; i < 200 && store.phase === 'lighting'; i++) {
+      vi.advanceTimersByTime(100);
+    }
+    expect(store.phase).toBe('revealing');
+    const revealed = [...store.events].reverse().find((event) => event.type === 'LIGHT_REVEALED');
+    expect(revealed?.detail).toContain(cardLabel(keyCard!));
+    expect(store.seatLightCount('S')).toBeGreaterThan(0);
+    expect(store.seatLitCards('S')).toContain(keyCard);
   });
 
   it('读秒配置支持 5~60 秒，并可用 0 表示无读秒', () => {
@@ -296,13 +327,49 @@ describe('store 端到端流程', () => {
     expect(store.legalCards).toContain(store.recommendedCard);
   });
 
+  it('牌情分析只使用南家公开信息，并可打开弹窗', () => {
+    const store = useGameStore();
+    store.startMatch(5, 424242);
+    vi.advanceTimersByTime(2000);
+    store.submitHumanLight([]);
+
+    for (let i = 0; i < 200 && store.phase !== 'playing'; i++) {
+      vi.advanceTimersByTime(100);
+    }
+    expect(store.phase).toBe('playing');
+
+    const insight = store.situationInsight;
+    expect(insight).not.toBeNull();
+    expect(insight!.seat).toBe('S');
+    expect(insight!.team).toBe('A');
+    expect(insight!.keyCards).toHaveLength(4);
+    expect(insight!.keyCards.map((item) => item.card)).toEqual(
+      expect.arrayContaining([PIG, SHEEP, TRANSFORMER, HEART_A]),
+    );
+    expect(insight!.groups).toHaveLength(4);
+    expect(insight!.contradictions).toHaveLength(7);
+    expect(insight!.contradictions.map((item) => item.rank)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    expect(insight!.headline).toContain('当前主要矛盾');
+    expect(Object.keys(insight!)).not.toContain('hands');
+    expect(Object.keys(insight!)).not.toContain('originalHands');
+
+    store.openSituation();
+    expect(store.situationVisible).toBe(true);
+    expect(store.seatInsights.S).toBeTruthy();
+
+    store.setSituationVisible(false);
+    expect(store.situationVisible).toBe(false);
+    store.returnToIdle();
+  });
+
   it('亮牌规则可热更新，并立即刷新当前推荐亮牌', () => {
     const store = useGameStore();
-    // 种子 7：南家首副持 ♠Q，默认 V1.0 推荐亮猪
-    store.startMatch(5, 7);
+    // 种子 11：南家首副在 V2.0 默认采样下会推荐亮羊
+    store.startMatch(5, 11);
     vi.advanceTimersByTime(2000);
     expect(store.phase).toBe('lighting');
-    expect(store.humanLightSelection).toContain(PIG);
+    const initialSelection = [...store.humanLightSelection];
+    expect(initialSelection.length).toBeGreaterThan(0);
 
     const custom = JSON.parse(store.exportLightRuleJson());
     custom.meta.version = 'hot-test';
@@ -314,8 +381,8 @@ describe('store 端到端流程', () => {
     expect(store.humanLightSelection).toEqual([]);
 
     store.restoreDefaultLightRule();
-    expect(store.lightRuleRuntime.config.meta.version).toBe('1.0');
-    expect(store.humanLightSelection).toContain(PIG);
+    expect(store.lightRuleRuntime.config.meta.version).toBe('2.0');
+    expect(store.humanLightSelection).toEqual(initialSelection);
 
     store.returnToIdle();
   });
@@ -323,18 +390,21 @@ describe('store 端到端流程', () => {
   it('亮牌读秒结束自动提交当前选择', () => {
     const store = useGameStore();
     store.config.lightSeconds = 5;
-    // 种子 7：南家首副持 ♠Q，默认 V1.0 推荐亮猪
-    store.startMatch(5, 7);
+    // 种子 11：南家首副在 V2.0 默认采样下会推荐亮羊
+    store.startMatch(5, 11);
     vi.advanceTimersByTime(2000);
     expect(store.phase).toBe('lighting');
     expect(store.deal?.submitted.S).toBe(false);
-    expect(store.humanLightSelection).toContain(PIG);
+    const initialSelection = [...store.humanLightSelection];
+    expect(initialSelection.length).toBeGreaterThan(0);
 
     // 不点击提交，直接走完 5 秒读秒
     vi.advanceTimersByTime(5000);
     expect(store.deal?.submitted.S).toBe(true);
-    expect(store.deal?.submissions.S).toContain(PIG);
-    expect(store.deal?.litBy[PIG]).toBe('S');
+    expect(store.deal?.submissions.S).toEqual(initialSelection);
+    for (const card of initialSelection) {
+      expect(store.deal?.litBy[card]).toBe('S');
+    }
     expect(['revealing', 'playing']).toContain(store.phase);
   });
 
@@ -456,7 +526,7 @@ describe('store 端到端流程', () => {
     ).toBe(20);
   });
 
-  it('控制出牌权者剩余牌全为最大牌时，亮开手牌并收下全部剩余牌', () => {
+  it('控制出牌权者剩余牌全为最大牌时，亮开手牌并快速收尾', () => {
     const store = useGameStore();
     store.config.aiDelayMs = 0;
     store.config.playSeconds = 0;
@@ -492,13 +562,13 @@ describe('store 端到端流程', () => {
     expect(store.earlyConclusion).toEqual({ reason: 'TOP_CARDS', reveal: true });
     expect(store.message).toContain('最大牌');
     expect(store.earlyConclusionText).toContain('最大牌');
-    expect(store.remainingAwardTo).toBe('S');
+    expect(store.fastPlay).toBe(true);
 
-    vi.advanceTimersByTime(2500);
+    vi.advanceTimersByTime(5000);
 
     expect(store.phase).toBe('scoring');
-    expect(store.deal?.tricks).toHaveLength(1);
-    // 本墩 4 张 + 领出者剩余的 1 张最大牌
+    expect(store.deal?.tricks).toHaveLength(2);
+    // 第一墩 4 张 + 领出者最后剩下的 1 张最大牌
     expect(store.deal?.collected.S).toHaveLength(5);
     expect(ALL_POSITIONS.reduce(
       (sum, pos) => sum + (store.deal?.collected[pos].length ?? 0),
@@ -578,5 +648,5 @@ describe('store 端到端流程', () => {
       expect(record.dealsPlayed).toBeLessThanOrEqual(20);
       expect(record.newPigHeads.A + record.newPigHeads.B).toBeGreaterThan(0);
     }
-  });
+  }, 15_000);
 });

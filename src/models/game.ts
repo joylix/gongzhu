@@ -125,6 +125,8 @@ export interface CardPlay {
   ai?: boolean;
   /** 南家只剩唯一合法牌时的自动出牌 */
   single?: boolean;
+  /** 快速收尾阶段自动出牌 */
+  fast?: boolean;
 }
 
 export interface Trick {
@@ -301,7 +303,8 @@ export type GameEventType =
   | 'SCORE_CALCULATED'
   | 'PIG_HEAD_ASSIGNED'
   | 'ROUND_COMPLETED'
-  | 'MATCH_COMPLETED';
+  | 'MATCH_COMPLETED'
+  | 'HUMAN_UNDO';
 
 export interface GameEvent {
   seq: number;
@@ -325,11 +328,12 @@ export const EVENT_TYPE_TEXT: Record<GameEventType, string> = {
   TIMEOUT_AUTO_PLAY: '超时代打',
   AI_TAKEOVER_STARTED: 'AI 接管',
   TRICK_COMPLETED: '墩结算',
-  DEAL_CONCLUDED: '提前结束',
+  DEAL_CONCLUDED: '快速收尾',
   SCORE_CALCULATED: '副结算',
   PIG_HEAD_ASSIGNED: '画猪头',
   ROUND_COMPLETED: '局结算',
   MATCH_COMPLETED: '盘终',
+  HUMAN_UNDO: '悔牌',
 };
 
 /** 一副牌的完整复盘记录 */
@@ -343,6 +347,8 @@ export interface DealRecord {
   litBy: Record<number, Position>;
   autoLitCards: number[];
   allKeyCardsLit: boolean;
+  /** 四家原始手牌。仅在结算后写入，供复盘页展示四家持牌。 */
+  originalHands: Record<Position, number[]>;
   tricks: Trick[];
   collected: Record<Position, number[]>;
   score: DealScore | null;

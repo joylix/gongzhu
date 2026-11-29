@@ -486,6 +486,13 @@ onBeforeUnmount(() => {
   top: calc(3px + var(--pc-label-size) + 1px);
   left: 3px;
 }
+/* 叠放手牌只露出左侧一条。中央大字母被右侧相邻牌裁掉后，残缺字形容易被看成
+   “问”等错字；除整手牌最后一张（完整可见）外，不在手牌里显示中央大字母。
+   左上角点数与花色始终完整，牌面识别不受影响。 */
+.hand .card-slot:not(:last-child) :deep(.pc-court),
+.hand .suit-group:not(:last-child) .card-slot:last-child :deep(.pc-court) {
+  display: none;
+}
 .hand :deep(.pc-label-bottom) {
   right: 3px;
   bottom: 3px;

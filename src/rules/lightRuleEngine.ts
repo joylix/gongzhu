@@ -1,5 +1,8 @@
 /**
- * 亮牌决策引擎：严格实现 `docs/拱猪亮牌规则_V1.0.md` 的模块 A→B→C→D。
+ * 亮牌决策引擎：实现 `docs/拱猪亮牌规则_V2.0.md` 的模块 A→E。
+ *
+ * 模块 A→D 是 V1.0 的概率基线；模块 E 在此基础上叠加绝对分与手牌结构
+ * 实战规则（安全否决 > 结构强制 > 牌型下限 > 概率/互斥/采样）。
  *
  * 该引擎是纯函数；规则由调用方注入（默认读取当前热插拔规则注册表），
  * 因此管理员更新规则后，下一次推荐/提交亮牌会立即使用新参数。
@@ -24,6 +27,11 @@ import {
   type LightRuleConfig,
   type ShapeBonusConfig,
 } from './lightRuleConfig';
+import {
+  evaluatePracticalRules,
+  type HandProfile,
+  type PracticalEvaluation,
+} from './lightPracticalRules';
 import { getActiveLightRule } from './lightRuleRegistry';
 
 export interface SlamProbabilityInput {
@@ -58,6 +66,8 @@ export interface LightDecisionInput {
 export interface LightDecisionDebug {
   flag: LightFlag;
   x: number;
+  sMe: number;
+  sOp: number;
   P_base: Partial<LightKeyValues>;
   F_card: Partial<LightKeyValues>;
   F_slam: Partial<LightKeyValues>;
@@ -67,6 +77,14 @@ export interface LightDecisionDebug {
   threshold: Partial<LightKeyValues>;
   candidates: LightKey[];
   final: LightKey[];
+  practical: {
+    profile: HandProfile;
+    vetoed: LightKey[];
+    allowed: LightKey[];
+    forced: LightKey[];
+    floors: Partial<LightKeyValues>;
+    notes: string[];
+  };
 }
 
 export interface LightDecision {
@@ -464,11 +482,122 @@ function deriveRandom(
 }
 
 /**
+ * 模块 D 之后的反事实修正（默认关闭）。
+ *
+ * 历史评估显示：默认规则系统性少亮羊、多亮变压器，并在长红桃时少亮 ♥A。
+ * 该修正只在显式启用 `module_d.post_adjust.enabled` 时生效，V1.0 行为不变。
+ */
+function applyPostAdjust(
+  keys: LightKey[],
+  hand: number[],
+  rule: LightRuleConfig,
+  x: number,
+  nMax: number,
+  candidates: LightKey[],
+): LightKey[] {
+  const config = rule.module_d.post_adjust;
+  if (!config?.enabled) return keys;
+
+  // 修正不能突破当前分支的 N_max，保持与 V1.0 上限一致。
+  const limit = Math.min(config.max_lights, nMax);
+  const allowed = new Set(candidates);
+
+  const selected = new Set(keys);
+  const suitLength = (suit: SuitIndex): number =>
+    hand.filter((card) => getSuit(card) === suit).length;
+
+  if (
+    selected.has('trans') &&
+    suitLength(0) >= config.trans_remove_min_suit
+  ) {
+    selected.delete('trans');
+  }
+  // 羊的硬否决优先于所有修正：对方领先 800 分以上时不补亮羊。
+  if (
+    allowed.has('sheep') &&
+    x > rule.branches.sheep_veto_threshold &&
+    hand.includes(SHEEP) &&
+    !selected.has('sheep') &&
+    suitLength(1) >= config.sheep_min_suit
+  ) {
+    selected.add('sheep');
+  }
+  if (
+    allowed.has('hA') &&
+    hand.includes(HEART_A) &&
+    !selected.has('hA') &&
+    suitLength(2) >= config.hA_min_suit
+  ) {
+    selected.add('hA');
+  }
+
+  if (selected.size > limit) {
+    // 超限时优先丢弃变压器、猪，再丢 ♥A，最后才丢羊。
+    for (const key of ['trans', 'pig', 'hA', 'sheep'] as LightKey[]) {
+      if (selected.size <= limit) break;
+      selected.delete(key);
+    }
+  }
+
+  return LIGHT_KEYS.filter((key) => selected.has(key));
+}
+
+/**
+ * 应用模块 E 的最终结果：
+ * 1. 删除被绝对分/结构否决的牌；
+ * 2. 按优先级加入结构强制牌，必要时替换概率最低的非强制牌；
+ * 3. 保持 LIGHT_KEYS 的固定顺序，便于测试与展示。
+ */
+function applyPracticalOverrides(
+  keys: LightKey[],
+  practical: PracticalEvaluation,
+  nMax: number,
+  pEff: Partial<LightKeyValues>,
+): LightKey[] {
+  const selected = keys.filter((key) => !practical.vetoed.has(key));
+  const forcedKeys = new Set(practical.forced.map((item) => item.key));
+
+  for (const item of practical.forced) {
+    if (selected.includes(item.key)) continue;
+    if (selected.length < nMax) {
+      selected.push(item.key);
+      pEff[item.key] = 1;
+      continue;
+    }
+    if (selected.length === 0) continue;
+
+    // 已满：替换概率最低的非强制牌；若全是更高优先级的强制牌，则放弃。
+    let dropIndex = -1;
+    let dropScore = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < selected.length; i++) {
+      const key = selected[i];
+      if (forcedKeys.has(key)) continue;
+      const score = pEff[key] ?? 0;
+      if (score < dropScore) {
+        dropScore = score;
+        dropIndex = i;
+      }
+    }
+    if (dropIndex < 0) continue;
+    selected.splice(dropIndex, 1);
+    selected.push(item.key);
+    pEff[item.key] = 1;
+  }
+
+  for (const key of LIGHT_KEYS) {
+    if (!selected.includes(key)) delete pEff[key];
+  }
+  return LIGHT_KEYS.filter((key) => selected.includes(key));
+}
+
+/**
  * 计算一次亮牌决策。
  * 返回的 cards 已经过滤“非本人持有/全局已亮/硬禁止”，可直接提交。
  */
 export function decideLights(input: LightDecisionInput): LightDecision {
   const rule = input.rule ?? getActiveLightRule();
+  const sMe = clamp(input.teamSmallScore / rule.meta.s_ref, -1, 1);
+  const sOp = clamp(input.opponentSmallScore / rule.meta.s_ref, -1, 1);
   const x = clamp(
     (input.teamSmallScore - input.opponentSmallScore) / rule.meta.s_ref,
     -1,
@@ -476,9 +605,17 @@ export function decideLights(input: LightDecisionInput): LightDecision {
   );
   const flag = classifyBranch(x, rule);
   const pBase = moduleA(x, flag, rule);
+  const practical = evaluatePracticalRules(
+    { hand: input.hand, sMe, sOp, x, flag },
+    rule.module_e,
+  );
 
   // A 模块硬否决：对方领先 800 分以上时羊概率归零，任何因子不得复活。
-  if (x <= rule.branches.sheep_veto_threshold) pBase.sheep = 0;
+  // V2.0 启用模块 E 后，改由绝对分否决统一处理（敌方正/负极限）。
+  if (!rule.module_e.enabled && x <= rule.branches.sheep_veto_threshold) {
+    pBase.sheep = 0;
+  }
+  for (const key of practical.vetoed) pBase[key] = 0;
 
   const alreadyLit = new Set(input.litCards ?? []);
   const heldKeys = LIGHT_KEYS.filter(
@@ -486,7 +623,12 @@ export function decideLights(input: LightDecisionInput): LightDecision {
   );
 
   const hearts = heartAStructure(input.hand);
-  const structuralBanHA = hearts.banned && (flag === 'normal' || flag === 'rush');
+  // 模块 E 已显式允许的 ♥A 结构（单张无忧、HAKQ、HAxxx、5+ 张等）不再套用
+  // V1.0 的“短红桃无 K/Q 常规禁亮”；未允许时仍保留原结构性禁亮。
+  const structuralBanHA =
+    !practical.allowed.has('hA') &&
+    hearts.banned &&
+    (flag === 'normal' || flag === 'rush');
   // §6.2/§6.7：猪门恰好 3 张时，常规分支硬性不推荐亮猪。
   // 绝境/搏杀分支仍保留规则文档允许的赌博性亮猪。
   const structuralBanPig = flag === 'normal' && cardsOfSuit(input.hand, 3).length === 3;
@@ -496,6 +638,10 @@ export function decideLights(input: LightDecisionInput): LightDecision {
   const pRaw: Partial<LightKeyValues> = {};
   for (const key of heldKeys) {
     let cardFactor = moduleB(key, input.hand, rule);
+    // 模块 E 的结构性牌型因子下限先于分支约束应用，确保冲锋分支的
+    // “负分牌只减不增”仍然拥有最终否决权。
+    const floor = practical.factorFloors[key];
+    if (floor !== undefined) cardFactor = Math.max(cardFactor, floor);
     // 5.4 下游约束：防止后续牌型因子反向抵消模块 A 的分支意图。
     if (flag === 'desperate' && (key === 'trans' || key === 'hA')) {
       cardFactor = Math.max(cardFactor, 1);
@@ -519,6 +665,17 @@ export function decideLights(input: LightDecisionInput): LightDecision {
       const diff = (pRaw[b] ?? 0) - (pRaw[a] ?? 0);
       return diff !== 0 ? diff : KIND_INDEX[a] - KIND_INDEX[b];
     });
+
+  // 结构强制牌即使因分支压制导致 P_base=0，也要进入候选/调试列表。
+  for (const item of practical.forced) {
+    if (
+      heldKeys.includes(item.key) &&
+      !practical.vetoed.has(item.key) &&
+      !candidates.includes(item.key)
+    ) {
+      candidates.push(item.key);
+    }
+  }
 
   const set: LightKey[] = [];
   const nMax = rule.module_d.n_max[flag];
@@ -549,12 +706,37 @@ export function decideLights(input: LightDecisionInput): LightDecision {
     if (random <= (pEff[key] ?? 0)) final.push(key);
   }
 
+  let adjusted = applyPostAdjust(final, input.hand, rule, x, nMax, candidates);
+
+  if (rule.module_e.enabled) {
+    adjusted = applyPracticalOverrides(adjusted, practical, nMax, pEff);
+  } else {
+    // V1.0 兼容：5 张红桃含 ♥A 时直接亮 ♥A（己方小分 ≤ -800 时除外）。
+    const heartsInHand = cardsOfSuit(input.hand, 2);
+    const fiveHeartHA = heartsInHand.length === 5 && heartsInHand.includes(HEART_A);
+    if (fiveHeartHA && !alreadyLit.has(HEART_A)) {
+      if (input.teamSmallScore <= -800) {
+        for (let i = adjusted.length - 1; i >= 0; i--) {
+          if (adjusted[i] === 'hA') {
+            adjusted.splice(i, 1);
+            delete pEff.hA;
+          }
+        }
+      } else if (!adjusted.includes('hA') && adjusted.length < nMax) {
+        adjusted.push('hA');
+        pEff.hA = 1;
+      }
+    }
+  }
+
   return {
-    cards: final.map((key) => KEY_TO_CARD[key]),
-    keys: final,
+    cards: adjusted.map((key) => KEY_TO_CARD[key]),
+    keys: adjusted,
     debug: {
       flag,
       x: round(x),
+      sMe: round(sMe),
+      sOp: round(sOp),
       P_base: mapValues(pBase, round),
       F_card: mapValues(fCard, round),
       F_slam: mapValues(fSlam, round),
@@ -563,7 +745,15 @@ export function decideLights(input: LightDecisionInput): LightDecision {
       P_eff: mapValues(pEff, round),
       threshold: mapValues(rule.module_d.threshold[flag], round),
       candidates,
-      final,
+      final: adjusted,
+      practical: {
+        profile: practical.profile,
+        vetoed: [...practical.vetoed],
+        allowed: [...practical.allowed],
+        forced: practical.forced.map((item) => item.key),
+        floors: mapValues(practical.factorFloors, round),
+        notes: practical.notes,
+      },
     },
   };
 }

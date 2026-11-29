@@ -4,6 +4,7 @@ import {
   SHEEP,
   TRANSFORMER,
   baseHeartValue,
+  getRank,
   getSuit,
   type SuitIndex,
 } from '../models/card';
@@ -61,6 +62,15 @@ export interface PublicKnowledge {
   handSizes: Record<Position, number>;
   voids: SuitVoidMap;
 
+  /**
+   * 软缺门推断：某家跟出某门最小的 2 后，一般说明该门已经打完。
+   * 与 `voids` 不同，这不是硬事实，只以置信度参与概率推断；
+   * 如果该家之后又跟出同一门，软缺门会被自动撤销。
+   */
+  softVoids: SuitVoidMap;
+  /** 软缺门置信度（0..1）。 */
+  softVoidConfidence: Record<Position, Record<SuitIndex, number>>;
+
   knownHolders: Map<number, Position>;
 
   currentTrick: PlayObservation['currentTrick'];
@@ -105,6 +115,11 @@ function emptyVoids(): SuitVoidMap {
   };
 }
 
+function emptySoftVoidConfidence(): Record<Position, Record<SuitIndex, number>> {
+  const zero = (): Record<SuitIndex, number> => ({ 0: 0, 1: 0, 2: 0, 3: 0 });
+  return { S: zero(), E: zero(), N: zero(), W: zero() };
+}
+
 function addPlayed(
   knowledge: PublicKnowledge,
   play: CardPlay,
@@ -114,6 +129,94 @@ function addPlayed(
   knowledge.playedBy[play.position].push(play.card);
   if (leadSuit !== null && getSuit(play.card) !== leadSuit) {
     knowledge.voids[play.position][leadSuit] = true;
+  }
+}
+
+/**
+ * 该家是否已经有明显的满贯/全红收集路线。
+ *
+ * 跟出 2 通常意味着“这门只剩最后一张”，但如果该家正在收满贯，先出 2
+ * 很可能只是保留大牌，不能据此认定缺门。
+ */
+function isGrandSlamChase(pos: Position, knowledge: PublicKnowledge): boolean {
+  const confirmed = knowledge.confirmed[pos];
+  return confirmed.keyCards >= 2 || confirmed.hearts >= 8;
+}
+
+/** 已知仍持有该门未打出的牌（例如亮牌）时，软缺门不成立。 */
+function hasKnownUnplayedSuitCard(
+  pos: Position,
+  suit: SuitIndex,
+  knowledge: PublicKnowledge,
+): boolean {
+  for (const [card, holder] of knowledge.knownHolders) {
+    if (holder !== pos) continue;
+    if (getSuit(card) !== suit) continue;
+    if (!knowledge.played.has(card)) return true;
+  }
+  return false;
+}
+
+/**
+ * 从“跟出 2”推断软缺门。
+ *
+ * 一般判断：某家跟出某门最小的 2，说明这已经是他该门的最后一张；
+ * 否则通常会先出中间张或大牌。例外：
+ * - 该家正在收满贯/全红，先出 2 可能只是保留大牌；
+ * - 己方同伴主动跟 2 帮对家卖猪时，2 可能只是配合信号。
+ *
+ * 之后若该家又跟出同一门，说明“最后一张”的判断不成立，软缺门自动撤销。
+ */
+function applyFollowTwoInference(
+  knowledge: PublicKnowledge,
+  obs: PlayObservation,
+): void {
+  const tricks = [...obs.trickHistory, obs.currentTrick];
+  for (const trick of tricks) {
+    if (trick.plays.length === 0) continue;
+    const leadSuit = getSuit(trick.plays[0].card);
+    const winner = bestCurrentPlay(trick.plays);
+
+    for (let index = 0; index < trick.plays.length; index++) {
+      const played = trick.plays[index];
+      const pos = played.position;
+      if (pos === knowledge.self) continue;
+      // 垫掉旁门 2 不说明该门剩余张数；只有领出/跟出本门才有信息。
+      if (getSuit(played.card) !== leadSuit) continue;
+
+      if (index === 0) {
+        // 之后又领出同一门，说明此前“2 是最后一张”的判断不成立。
+        knowledge.softVoids[pos][leadSuit] = false;
+        knowledge.softVoidConfidence[pos][leadSuit] = 0;
+        continue;
+      }
+
+      if (hasKnownUnplayedSuitCard(pos, leadSuit, knowledge)) {
+        // 已知仍持有该门未打出的牌（例如亮牌），软缺门不成立。
+        knowledge.softVoids[pos][leadSuit] = false;
+        knowledge.softVoidConfidence[pos][leadSuit] = 0;
+        continue;
+      }
+
+      if (getRank(played.card) === 0) {
+        if (isGrandSlamChase(pos, knowledge)) {
+          knowledge.softVoids[pos][leadSuit] = false;
+          knowledge.softVoidConfidence[pos][leadSuit] = 0;
+          continue;
+        }
+        const pigSellAssist =
+          pos === knowledge.partner &&
+          knowledge.keyCards.pig.remaining &&
+          winner !== null &&
+          teamOf(winner.position) === knowledge.ownTeam;
+        knowledge.softVoids[pos][leadSuit] = true;
+        knowledge.softVoidConfidence[pos][leadSuit] = pigSellAssist ? 0.25 : 0.8;
+      } else {
+        // 又跟出同一门，撤销此前“2 是最后一张”的软判断。
+        knowledge.softVoids[pos][leadSuit] = false;
+        knowledge.softVoidConfidence[pos][leadSuit] = 0;
+      }
+    }
   }
 }
 
@@ -209,6 +312,8 @@ export function buildPublicKnowledge(obs: PlayObservation): PublicKnowledge {
     unseen: [],
     handSizes: { ...obs.handSizes },
     voids: emptyVoids(),
+    softVoids: emptyVoids(),
+    softVoidConfidence: emptySoftVoidConfidence(),
     knownHolders: new Map<number, Position>(),
     currentTrick: obs.currentTrick,
     currentWinner: null,
@@ -284,7 +389,175 @@ export function buildPublicKnowledge(obs: PlayObservation): PublicKnowledge {
     }
   }
 
+  // “跟出 2 = 该门最后一张”的软推断。必须在硬缺门和已知持牌都建立之后再做。
+  applyFollowTwoInference(knowledge, obs);
+
   return knowledge;
+}
+
+/* ------------------------------------------------------------------ *
+ * 动态花色分布推断
+ * ------------------------------------------------------------------ */
+
+const SUIT_INDEXES: SuitIndex[] = [0, 1, 2, 3];
+
+/** 某座位在每门花色上的期望剩余张数 / 缺门概率 / 份额。 */
+export type SeatSuitNumbers = Record<Position, Record<SuitIndex, number>>;
+
+export interface SuitCountInference {
+  /** 公开信息推断出的剩余张数期望（自己精确）。 */
+  expected: SeatSuitNumbers;
+  /** 该家已经缺这一门的概率（0..1）。 */
+  voidProbability: SeatSuitNumbers;
+  /** 在“尚未分配的该门牌”中，该家占的份额。 */
+  share: SeatSuitNumbers;
+}
+
+const suitInferenceCache = new WeakMap<PublicKnowledge, SuitCountInference>();
+
+function emptySeatSuitNumbers(): SeatSuitNumbers {
+  return {
+    S: { 0: 0, 1: 0, 2: 0, 3: 0 },
+    E: { 0: 0, 1: 0, 2: 0, 3: 0 },
+    N: { 0: 0, 1: 0, 2: 0, 3: 0 },
+    W: { 0: 0, 1: 0, 2: 0, 3: 0 },
+  };
+}
+
+/**
+ * 亮牌带来的“这门较长”先验。
+ *
+ * 亮变压器（♣10）通常意味着亮牌者愿意用梅花控制局面，因此其梅花长度
+ * 应比纯容量分配更高；亮其他关键牌同理，只是信号弱一些。只用公开亮牌
+ * 信息，不读取隐藏手牌。
+ */
+function litSuitLengthPrior(
+  pos: Position,
+  suit: SuitIndex,
+  knowledge: PublicKnowledge,
+): number {
+  let factor = 1;
+  for (const card of knowledge.litCards) {
+    if (knowledge.played.has(card)) continue;
+    if (knowledge.litBy[card] !== pos) continue;
+    if (getSuit(card) !== suit) continue;
+    factor = Math.max(factor, card === TRANSFORMER ? 1.7 : 1.25);
+  }
+  return factor;
+}
+
+/**
+ * 动态推断各家剩余花色张数与缺门概率。
+ *
+ * 只用公开信息：
+ * - 自己手牌精确；
+ * - 已亮且未打出的牌固定到亮牌者；
+ * - 其余未见牌按“剩余手牌容量 × 亮牌花色先验”分配；
+ * - 已经垫过某门（公开缺门）的座位不再参与该门分配。
+ *
+ * 这是“北家应该从南家亮变压器推断南家梅花较长”这类读牌的量化版本：
+ * 亮牌者在其亮牌花色上的份额被抬高，对手在该门的缺门概率随之上升。
+ */
+export function inferSuitCounts(knowledge: PublicKnowledge): SuitCountInference {
+  const cached = suitInferenceCache.get(knowledge);
+  if (cached) return cached;
+
+  const expected = emptySeatSuitNumbers();
+  const voidProbability = emptySeatSuitNumbers();
+  const share = emptySeatSuitNumbers();
+
+  // 自己：精确。
+  for (const suit of SUIT_INDEXES) {
+    const own = knowledge.ownHand.filter((card) => getSuit(card) === suit).length;
+    expected[knowledge.self][suit] = own;
+    voidProbability[knowledge.self][suit] = own === 0 ? 1 : 0;
+  }
+
+  // 已亮未打的牌已知归属，先固定下来并占用对应座位的容量。
+  const fixedCount: Record<Position, number> = { S: 0, E: 0, N: 0, W: 0 };
+  const fixedBySuit = emptySeatSuitNumbers();
+  for (const card of knowledge.unseen) {
+    const holder = knowledge.knownHolders.get(card);
+    if (!holder || holder === knowledge.self) continue;
+    fixedCount[holder] += 1;
+    fixedBySuit[holder][getSuit(card)] += 1;
+  }
+
+  for (const suit of SUIT_INDEXES) {
+    const unseenSuit = knowledge.unseen.filter((card) => getSuit(card) === suit);
+    const fixedTotal = ALL_POSITIONS.reduce(
+      (sum, pos) => sum + (pos === knowledge.self ? 0 : fixedBySuit[pos][suit]),
+      0,
+    );
+    const freeCards = Math.max(0, unseenSuit.length - fixedTotal);
+
+    const eligible = ALL_POSITIONS.filter(
+      (pos) =>
+        pos !== knowledge.self &&
+        knowledge.handSizes[pos] > 0 &&
+        !knowledge.voids[pos][suit],
+    );
+    const weights = new Map<Position, number>();
+    let weightSum = 0;
+    for (const pos of eligible) {
+      const residual = Math.max(0, knowledge.handSizes[pos] - fixedCount[pos]);
+      // 软缺门不是硬约束，但会显著降低该家继续持有这一门的份额。
+      const soft = 1 - knowledge.softVoidConfidence[pos][suit];
+      const weight = residual * litSuitLengthPrior(pos, suit, knowledge) * soft;
+      weights.set(pos, weight);
+      weightSum += weight;
+    }
+
+    const ownTotal = expected[knowledge.self][suit] + unseenSuit.length;
+    share[knowledge.self][suit] =
+      ownTotal > 0 ? expected[knowledge.self][suit] / ownTotal : 0;
+
+    for (const pos of ALL_POSITIONS) {
+      if (pos === knowledge.self) continue;
+      const fixed = fixedBySuit[pos][suit];
+      if (knowledge.voids[pos][suit] || knowledge.handSizes[pos] <= 0) {
+        expected[pos][suit] = 0;
+        voidProbability[pos][suit] = 1;
+        share[pos][suit] = 0;
+        continue;
+      }
+
+      const weight = weights.get(pos) ?? 0;
+      const p = weightSum > 0 ? weight / weightSum : 0;
+      share[pos][suit] = p;
+      expected[pos][suit] = fixed + freeCards * p;
+
+      if (fixed > 0) {
+        // 已知手里有这一门，当然不可能缺门。
+        voidProbability[pos][suit] = 0;
+      } else if (freeCards <= 0) {
+        // 该门所有未见牌都有确定归属，其余家必然缺门。
+        voidProbability[pos][suit] = 1;
+      } else {
+        // 近似：freeCards 张自由牌没有一张落到该家。
+        voidProbability[pos][suit] = Math.max(
+          0,
+          Math.min(1, Math.pow(1 - p, freeCards)),
+        );
+      }
+
+      // 把“跟出 2”的软缺门叠加到分布上：期望张数按置信度衰减，
+      // 缺门概率至少达到软缺门置信度。
+      const soft = knowledge.softVoidConfidence[pos][suit];
+      if (soft > 0) {
+        expected[pos][suit] *= 1 - soft;
+        share[pos][suit] *= 1 - soft;
+        voidProbability[pos][suit] = Math.max(
+          soft,
+          Math.min(1, soft + (1 - soft) * voidProbability[pos][suit]),
+        );
+      }
+    }
+  }
+
+  const result: SuitCountInference = { expected, voidProbability, share };
+  suitInferenceCache.set(knowledge, result);
+  return result;
 }
 
 export function isCollected(knowledge: PublicKnowledge, card: number): boolean {
