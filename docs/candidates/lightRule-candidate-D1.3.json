@@ -1,0 +1,355 @@
+{
+  "meta": {
+    "version": "2.0-opt-c8f9812",
+    "s_ref": 1000,
+    "name": "拱猪亮牌规则 V2.0 · 反事实优化候选",
+    "description": "反事实表 + sep-CMA-ES 候选：训练种子 1–40，验证种子 1000001–1000015。仅作为候选，默认不启用。",
+    "updated_at": "2026-11-30T07:32:28.209Z"
+  },
+  "branches": {
+    "desperate_threshold": -0.8536013976463239,
+    "gamble_threshold": -0.2652191263041789,
+    "rush_threshold": 0.6458558280825338,
+    "sheep_veto_threshold": -0.8
+  },
+  "module_a": {
+    "pig": {
+      "k": 2.128838132680101,
+      "b": 1.06147910088018
+    },
+    "hA": {
+      "k": 3.229267934394447,
+      "b": 1.9218309335609363
+    },
+    "sheep": {
+      "k": 3.073903121348354,
+      "b": -0.6611394728652511
+    },
+    "trans": {
+      "k": 2.50653608520419,
+      "b": 0.5097105403204117
+    },
+    "targets": {
+      "desperate": {
+        "pig": 0.75,
+        "hA": 0.85,
+        "trans": 0.95
+      },
+      "gamble": {
+        "pig": 0.65,
+        "hA": 0.6,
+        "trans": 0.7
+      },
+      "rush": {
+        "trans": 0.95,
+        "sheep": 0.7
+      },
+      "normal": {}
+    }
+  },
+  "module_b": {
+    "count_factor": {
+      "pig": {
+        "1": 0.3,
+        "2": 0.42,
+        "3": 0.55,
+        "4": 1,
+        "5+": 1.6
+      },
+      "trans": {
+        "1": 0.3,
+        "2": 0.5,
+        "3": 0.85,
+        "4": 1.25,
+        "5+": 1.45
+      },
+      "sheep": {
+        "1": 0.6,
+        "2": 0.8,
+        "3": 1,
+        "4": 1.2,
+        "5": 1.4,
+        "6+": 1.55
+      }
+    },
+    "hA": {
+      "lambda1": 0.9,
+      "lambda2": 1.5,
+      "lambda3": 0.3
+    },
+    "points": {
+      "gamma": 0.8,
+      "delta": 6,
+      "kappa": 0.7,
+      "theta": 0.5
+    },
+    "control": {
+      "mu1": 0.8,
+      "mu2": 1.2,
+      "mu3": 0.4,
+      "eta": 3,
+      "nu1": 1,
+      "nu2": 2
+    },
+    "single_spade_pig_factor": 0.45,
+    "zero_risk_trans_floor": 1.3,
+    "shape_bonus": {
+      "enabled": true,
+      "big_heart_min_rank": 9,
+      "pig_pen_min_rank": 11,
+      "short_suit_max_cards": 1,
+      "trans_two_clubs_floor": 1.8,
+      "trans_three_clubs_floor": 1.8,
+      "sheep_three_diamonds_floor": 1,
+      "pig_four_spades_floor": 2.2,
+      "hA_four_hearts_floor": 3
+    },
+    "card_factor_range": [
+      0.05,
+      2.5
+    ]
+  },
+  "module_c": {
+    "enabled": false,
+    "weights": {
+      "normal": {
+        "pig": [
+          0.75,
+          0.25
+        ],
+        "hA": [
+          0.85,
+          0.35
+        ],
+        "sheep": [
+          0.5,
+          0.4
+        ],
+        "trans": [
+          0.8,
+          0.5
+        ]
+      },
+      "gamble": {
+        "pig": [
+          0.4,
+          0.3
+        ],
+        "hA": [
+          0.5,
+          0.4
+        ],
+        "sheep": [
+          0.3,
+          0.45
+        ],
+        "trans": [
+          0.4,
+          0.55
+        ]
+      },
+      "desperate": {
+        "pig": [
+          0.15,
+          0.4
+        ],
+        "hA": [
+          0.2,
+          0.45
+        ],
+        "sheep": [
+          0.1,
+          0.45
+        ],
+        "trans": [
+          0.05,
+          0.7
+        ]
+      },
+      "rush": {
+        "pig": [
+          0.6,
+          0.4
+        ],
+        "hA": [
+          0.7,
+          0.5
+        ],
+        "sheep": [
+          0.4,
+          0.6
+        ],
+        "trans": [
+          0.5,
+          0.8
+        ]
+      }
+    }
+  },
+  "module_d": {
+    "threshold": {
+      "normal": {
+        "pig": 0.6,
+        "hA": 0.65,
+        "sheep": 0.45,
+        "trans": 0.55
+      },
+      "gamble": {
+        "pig": 0.45,
+        "hA": 0.5,
+        "sheep": 0.4,
+        "trans": 0.45
+      },
+      "desperate": {
+        "pig": 0.25,
+        "hA": 0.25,
+        "sheep": 0.3,
+        "trans": 0.2
+      },
+      "rush": {
+        "pig": 0.7,
+        "hA": 0.75,
+        "sheep": 0.35,
+        "trans": 0.3
+      }
+    },
+    "n_max": {
+      "normal": 2,
+      "gamble": 2,
+      "desperate": 3,
+      "rush": 2
+    },
+    "mutex": {
+      "pig+hA": {
+        "normal": 0.5,
+        "gamble": 0.65,
+        "desperate": 0.85,
+        "rush": 0.4
+      },
+      "pig+sheep": {
+        "normal": 0.75,
+        "gamble": 0.82,
+        "desperate": 0.9,
+        "rush": 0.8
+      },
+      "pig+trans": {
+        "normal": 0.6,
+        "gamble": 0.7,
+        "desperate": 0.88,
+        "rush": 0.5
+      },
+      "hA+sheep": {
+        "normal": 0.7,
+        "gamble": 0.78,
+        "desperate": 0.9,
+        "rush": 0.75
+      },
+      "hA+trans": {
+        "normal": 0.55,
+        "gamble": 0.68,
+        "desperate": 0.88,
+        "rush": 0.45
+      },
+      "sheep+trans": {
+        "normal": 0.85,
+        "gamble": 0.88,
+        "desperate": 0.92,
+        "rush": 0.95
+      },
+      "three_plus": {
+        "normal": 0.35,
+        "gamble": 0.5,
+        "desperate": 0.75,
+        "rush": 0.3
+      }
+    },
+    "post_adjust": {
+      "enabled": false,
+      "sheep_min_suit": 2,
+      "trans_remove_min_suit": 2,
+      "hA_min_suit": 4,
+      "max_lights": 3
+    }
+  },
+  "module_e": {
+    "enabled": true,
+    "score": {
+      "me_comfortable": 0.5,
+      "me_not_near_negative": -0.7,
+      "me_pig_caution": -0.75,
+      "me_near_negative": -0.8,
+      "op_deep_negative": -0.85,
+      "op_near_negative": -0.8,
+      "op_near_positive": 0.8,
+      "op_positive": 0.9
+    },
+    "profile": {
+      "control_min_rank": 9,
+      "loose_max_rank": 3,
+      "middle_min_rank": 4,
+      "middle_max_rank": 8,
+      "weak_control_max": 2,
+      "weak_loose_min": 5,
+      "weak_middle_max": 4,
+      "strong_control_min": 4,
+      "strong_middle_min": 5,
+      "short_suit_max_cards": 2
+    },
+    "hA": {
+      "single_comfortable_floor": 1.2,
+      "single_with_sheep_floor": 2,
+      "short_kill_floor": 2,
+      "akq_floor": 1.8,
+      "four_hearts_floor": 3,
+      "five_plus_floor": 2.2,
+      "single_with_sheep_force": true,
+      "short_kill_force": true,
+      "akqj_force": true,
+      "akq_control_gate": true,
+      "four_hearts_enabled": true,
+      "five_plus_force": true,
+      "five_plus_caution_veto": true
+    },
+    "sheep": {
+      "our_negative_force": true,
+      "akqj_force": true,
+      "five_diamonds_force": true,
+      "op_negative_veto": true,
+      "op_positive_veto": true,
+      "four_diamonds_short_force": true,
+      "three_diamonds_short_floor": 1.3,
+      "four_diamonds_floor": 1.2,
+      "four_diamonds_top_floor": 1.6,
+      "our_negative_floor": 2.2,
+      "two_top_floor": 1.2
+    },
+    "trans": {
+      "weak_hand_force": true,
+      "op_negative_force": false,
+      "our_negative_veto": true,
+      "op_positive_veto": true,
+      "strong_hand_veto": true,
+      "weak_hand_floor": 2.2,
+      "op_negative_floor": 1.8
+    },
+    "pig": {
+      "weak_hand_five_force": true,
+      "op_negative_force": false,
+      "our_negative_veto": true,
+      "strong_hand_veto": true,
+      "single_spade_exception": true,
+      "weak_hand_floor": 2.2,
+      "op_negative_floor": 1.8
+    }
+  },
+  "sampling": {
+    "mode": "random",
+    "seed_source": "deal_seed + seat + deal_index + card_type"
+  },
+  "game": {
+    "auto_light_last_one": true,
+    "light_info_mode": "open",
+    "light_seconds": 30,
+    "play_seconds": 30
+  }
+}

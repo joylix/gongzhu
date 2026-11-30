@@ -1,0 +1,33 @@
+{
+ "version": "calibrator-v1",
+ "targets": {
+  "allRed": {
+   "kind": "platt",
+   "a": 1.9988803301485454,
+   "b": 3.2516246893009564,
+   "samples": 24256
+  },
+  "slam": {
+   "kind": "platt",
+   "a": 1.303527272364299,
+   "b": -0.3232792988441498,
+   "samples": 24256
+  },
+  "pig": {
+   "kind": "temperature",
+   "temperature": 2.461514594685808,
+   "samples": 361408
+  },
+  "sheep": {
+   "kind": "temperature",
+   "temperature": 8.635522594717331,
+   "samples": 437728
+  },
+  "transformer": {
+   "kind": "temperature",
+   "temperature": 1.6111921279303267,
+   "samples": 317572
+  }
+ },
+ "id": "calibrator-event-D1.9"
+}

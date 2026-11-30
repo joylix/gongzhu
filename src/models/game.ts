@@ -306,6 +306,26 @@ export type GameEventType =
   | 'MATCH_COMPLETED'
   | 'HUMAN_UNDO';
 
+/**
+ * 决策来源。训练与反事实分析只把 ai / human / hosted 视为真实决策；
+ * timeout / auto-unique / fast-finish 是规则或界面兜底，不能当作策略样本。
+ */
+export type DecisionSource =
+  | 'ai'
+  | 'human'
+  | 'hosted'
+  | 'timeout'
+  | 'auto-unique'
+  | 'fast-finish';
+
+/** 一次出牌决策中进入 top-k 的候选评分。 */
+export interface CandidateScore {
+  card: number;
+  score: number;
+  /** 与首选牌的分数差，首选为 0。 */
+  gap: number;
+}
+
 export interface GameEvent {
   seq: number;
   at: string;
@@ -314,6 +334,14 @@ export interface GameEvent {
   dealIndex: number | null;
   position?: Position;
   card?: number;
+  /** 决策来源；非决策事件可省略。 */
+  source?: DecisionSource;
+  /** 出牌策略版本；CARD_PLAYED 等事件携带。 */
+  policyVersion?: string;
+  /** 当时生效的亮牌规则版本；亮牌相关事件携带。 */
+  lightRuleVersion?: string;
+  /** 出牌决策的 top-k 候选与评分；仅真实 AI 决策携带。 */
+  candidates?: CandidateScore[];
   detail: string;
 }
 
@@ -347,6 +375,11 @@ export interface DealRecord {
   litBy: Record<number, Position>;
   autoLitCards: number[];
   allKeyCardsLit: boolean;
+  /** 四家亮牌提交内容。仅在结算后写入，供离线复盘。 */
+  submissions: Record<Position, number[]>;
+  /** 本副使用的亮牌规则版本与出牌策略版本。 */
+  lightRuleVersion: string;
+  playPolicyVersion: string;
   /** 四家原始手牌。仅在结算后写入，供复盘页展示四家持牌。 */
   originalHands: Record<Position, number[]>;
   tricks: Trick[];

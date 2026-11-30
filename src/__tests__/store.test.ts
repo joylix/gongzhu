@@ -72,6 +72,54 @@ describe('store 端到端流程', () => {
     expect(totalCollected).toBe(52);
   });
 
+  it('决策日志记录来源、版本与亮牌提交内容', () => {
+    const store = useGameStore();
+    store.startMatch(5, 12345);
+    vi.advanceTimersByTime(2000);
+    store.submitHumanLight([]);
+    vi.advanceTimersByTime(4000);
+    store.setAutoPilot(true);
+    vi.advanceTimersByTime(200_000);
+
+    expect(store.phase).toBe('scoring');
+    const record = store.dealHistory[0];
+    expect(record.submissions.S).toEqual([]);
+    expect(record.lightRuleVersion).toBe('2.0');
+    expect(record.playPolicyVersion).toBe('fast-v1');
+
+    const lightEvents = store.events.filter((event) => event.type === 'PLAYER_LIGHT_SUBMITTED');
+    expect(lightEvents).toHaveLength(4);
+    for (const event of lightEvents) {
+      expect(event.source).toBeDefined();
+      expect(event.lightRuleVersion).toBe('2.0');
+      // 提交期事件仍不得携带具体牌种。
+      expect(event.card).toBeUndefined();
+    }
+    expect(lightEvents.find((event) => event.position === 'S')?.source).toBe('human');
+    expect(lightEvents.filter((event) => event.position !== 'S').every((event) => event.source === 'ai')).toBe(true);
+
+    const playEvents = store.events.filter((event) => event.type === 'CARD_PLAYED');
+    expect(playEvents.length).toBeGreaterThan(0);
+    for (const event of playEvents) {
+      expect(event.source).toBeDefined();
+      expect(event.policyVersion).toBe('fast-v1');
+    }
+    expect(playEvents.some((event) => event.source === 'hosted')).toBe(true);
+    expect(playEvents.some((event) => event.source === 'ai')).toBe(true);
+
+    const traced = playEvents.filter((event) => (event.candidates?.length ?? 0) > 0);
+    expect(traced.length).toBeGreaterThan(0);
+    for (const event of traced) {
+      expect(event.candidates!.length).toBeLessThanOrEqual(3);
+      expect(event.candidates!.some((item) => item.card === event.card)).toBe(true);
+      for (let i = 1; i < event.candidates!.length; i++) {
+        expect(event.candidates![i - 1].score).toBeGreaterThanOrEqual(
+          event.candidates![i].score,
+        );
+      }
+    }
+  });
+
   it('首副由持♠3者领出，首引花色无限制', () => {
     const store = useGameStore();
     store.startMatch(5, 777);
@@ -325,6 +373,45 @@ describe('store 端到端流程', () => {
     expect(store.isHumanTurn).toBe(true);
     expect(store.recommendedCard).not.toBeNull();
     expect(store.legalCards).toContain(store.recommendedCard);
+  });
+
+  it('深度推演只返回合法牌，并可把首选设为提示', async () => {
+    const store = useGameStore();
+    // 种子 2026：南家持 ♠3，首副由南家领出，合法牌多于一张。
+    store.startMatch(5, 2026);
+    vi.advanceTimersByTime(2000);
+    store.submitHumanLight([]);
+
+    for (let i = 0; i < 200 && store.phase !== 'playing'; i++) {
+      vi.advanceTimersByTime(100);
+    }
+    expect(store.phase).toBe('playing');
+    for (let i = 0; i < 200 && !store.isHumanTurn; i++) {
+      vi.advanceTimersByTime(100);
+    }
+    expect(store.isHumanTurn).toBe(true);
+    expect(store.legalCards.length).toBeGreaterThan(1);
+    expect(store.canDeepSearch).toBe(true);
+
+    const pending = store.runDeepSearch();
+    await vi.advanceTimersByTimeAsync(1);
+    const result = await pending;
+
+    expect(result).not.toBeNull();
+    expect(store.legalCards).toContain(result!.best);
+    expect(result!.worldCount).toBeGreaterThan(0);
+    expect(result!.candidates.length).toBeGreaterThan(0);
+    for (const candidate of result!.candidates) {
+      expect(store.legalCards).toContain(candidate.card);
+    }
+    expect(store.deepSearch?.best).toBe(result!.best);
+    expect(store.deepSearchRunning).toBe(false);
+
+    store.applyDeepSearchBest();
+    expect(store.hintCard).toBe(result!.best);
+    expect(store.recommendedCard).toBe(result!.best);
+
+    store.returnToIdle();
   });
 
   it('牌情分析只使用南家公开信息，并可打开弹窗', () => {

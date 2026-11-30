@@ -11,6 +11,11 @@ import type {
 
 const store = useGameStore();
 const insight = computed(() => store.situationInsight);
+const deepSearch = computed(() => store.deepSearch);
+
+function signed(value: number): string {
+  return `${value > 0 ? '+' : ''}${Math.round(value)}`;
+}
 
 function pct(value: number): string {
   return `${Math.round(Math.max(0, Math.min(1, value)) * 100)}%`;
@@ -176,6 +181,73 @@ function pointsText(points: number): string {
               </div>
               <div class="sd-evidence">{{ contradiction.evidence }}</div>
             </div>
+          </div>
+        </div>
+      </section>
+
+      <section v-if="store.canDeepSearch || deepSearch" class="sd-section">
+        <h3>深度推演（PIMC）</h3>
+        <div class="sd-note">
+          只使用南家自己的手牌、已出牌与公开推断：采样若干满足手牌张数、缺门和亮牌归属的隐藏世界，
+          再让四家按当前默认策略推演到本副结束，按本队平均小分排序。速度较慢，仅在需要时手动运行。
+        </div>
+        <div class="sd-search-actions">
+          <el-button
+            size="small"
+            type="primary"
+            plain
+            :loading="store.deepSearchRunning"
+            :disabled="!store.canDeepSearch"
+            @click="store.runDeepSearch()"
+          >
+            {{ deepSearch ? '重新推演' : '运行深度推演' }}
+          </el-button>
+          <el-button
+            v-if="deepSearch"
+            size="small"
+            type="success"
+            plain
+            @click="store.applyDeepSearchBest()"
+          >
+            把 {{ cardLabel(deepSearch.best) }} 设为提示
+          </el-button>
+          <span v-if="!store.canDeepSearch && !deepSearch" class="sd-search-hint">
+            仅在南家出牌且有多张合法牌时可用。
+          </span>
+        </div>
+        <div v-if="deepSearch" class="sd-search-result">
+          <div class="sd-search-meta">
+            {{ deepSearch.worldCount }} 个隐藏世界 · 用时 {{ Math.round(deepSearch.elapsedMs) }}ms ·
+            快速策略首选 {{ cardLabel(deepSearch.fastCard) }}
+          </div>
+          <div class="sd-search-head">
+            <span>候选</span>
+            <span>平均</span>
+            <span>区间</span>
+            <span>世界胜出</span>
+            <span>标记</span>
+          </div>
+          <div
+            v-for="candidate in deepSearch.candidates"
+            :key="`deep-${candidate.card}`"
+            class="sd-search-row"
+            :class="{ best: candidate.card === deepSearch.best }"
+          >
+            <span class="sd-search-card">{{ cardLabel(candidate.card) }}</span>
+            <span class="sd-search-mean" :class="{ negative: candidate.mean < 0 }">
+              {{ signed(candidate.mean) }}
+            </span>
+            <span class="sd-search-range">
+              {{ signed(candidate.min) }} ~ {{ signed(candidate.max) }}
+            </span>
+            <span class="sd-search-win">{{ pct(candidate.winRate) }}</span>
+            <span class="sd-search-tags">
+              <span v-if="candidate.card === deepSearch.best" class="sd-search-tag best">推演首选</span>
+              <span v-if="candidate.card === deepSearch.fastCard" class="sd-search-tag">快速首选</span>
+            </span>
+          </div>
+          <div class="sd-search-foot">
+            推演中的对手与同伴都按当前默认策略应对，因此这是“针对现有策略的改进”，不是完全对抗最优。
           </div>
         </div>
       </section>
@@ -482,6 +554,96 @@ function pointsText(points: number): string {
 }
 .sd-evidence {
   margin-top: 2px;
+  color: #8a7b4a;
+  font-size: 10px;
+  line-height: 1.5;
+}
+.sd-search-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.sd-search-hint {
+  color: #8a7b4a;
+  font-size: 11px;
+}
+.sd-search-result {
+  overflow: hidden;
+  border-radius: 8px;
+  border: 1px solid #e2dcc6;
+  background: #fffdf6;
+}
+.sd-search-meta {
+  padding: 6px 10px;
+  border-bottom: 1px dashed #e2dcc6;
+  color: #8a7b4a;
+  font-size: 10px;
+  font-weight: 700;
+}
+.sd-search-head,
+.sd-search-row {
+  display: grid;
+  grid-template-columns: 60px minmax(52px, 0.7fr) minmax(88px, 1fr) minmax(64px, 0.8fr) minmax(96px, 1.2fr);
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+}
+.sd-search-head {
+  color: #8a7b4a;
+  background: #f6f3e8;
+  font-size: 10px;
+  font-weight: 800;
+}
+.sd-search-row {
+  border-top: 1px solid #f0ebdb;
+  color: #5c5340;
+  font-size: 11px;
+}
+.sd-search-row.best {
+  background: #f3fbf6;
+}
+.sd-search-card {
+  color: #2f2a1a;
+  font-size: 15px;
+  font-weight: 900;
+}
+.sd-search-mean {
+  color: #1d6b45;
+  font-weight: 900;
+}
+.sd-search-mean.negative {
+  color: #a33a2a;
+}
+.sd-search-range {
+  color: #6b5e33;
+  font-variant-numeric: tabular-nums;
+}
+.sd-search-win {
+  color: #2f6f9f;
+  font-weight: 700;
+}
+.sd-search-tags {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.sd-search-tag {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: #eee9d8;
+  color: #6b5e33;
+  font-size: 9px;
+  font-weight: 800;
+}
+.sd-search-tag.best {
+  background: #d9f0e2;
+  color: #1d6b45;
+}
+.sd-search-foot {
+  padding: 6px 10px;
+  border-top: 1px dashed #e2dcc6;
   color: #8a7b4a;
   font-size: 10px;
   line-height: 1.5;

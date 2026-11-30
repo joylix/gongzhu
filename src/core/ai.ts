@@ -14,9 +14,15 @@ import type { LightRuleConfig } from '../rules/lightRuleConfig';
 import { decideLights } from '../rules/lightRuleEngine';
 import { buildPlayObservation, hashSeed, type PlayObservation } from './aiObservation';
 import { buildPublicKnowledge } from './aiKnowledge';
-import { estimateThreats } from './aiThreat';
+import { estimateThreats, type ThreatModel } from './aiThreat';
 import { type SeatInsight } from './aiInsight';
-import { choosePolicyPlay, type PlayScoreWeights } from './aiPolicy';
+import {
+  choosePolicyPlayDetailed,
+  type CandidateBreakdown,
+  type PlayScoreWeights,
+} from './aiPolicy';
+import type { PlayParams } from './playParams';
+import type { CalibratorSet } from './probabilityCalibration';
 
 export { recommendPlay } from './aiExplain';
 export type {
@@ -40,7 +46,7 @@ export interface LightAiInput {
   dealIndex: number;
   /** 当前已提交亮牌数量（不含自动亮） */
   litCount: number;
-  /** 发牌种子：用于规则 V2.0 的可复现采样 */
+  /** 亮牌采样盐：由发牌种子单向派生，AI 无法据此还原隐藏手牌。 */
   seed?: number;
   /** 已公开亮牌（open 模式） */
   litCards?: number[];
@@ -66,6 +72,20 @@ export function chooseLights(input: LightAiInput): number[] {
     litCount: input.litCount,
     rule: input.rule,
   }).cards;
+}
+
+/**
+ * 把原始发牌种子单向派生为亮牌采样盐。
+ *
+ * 亮牌 AI 只需要一个稳定随机源；直接传发牌种子会让 AI 输入包含
+ * “可还原整副隐藏手牌”的信息。派生后仍可复现，但不泄露发牌。
+ */
+export function lightSamplingSalt(
+  dealSeed: number,
+  position: Position,
+  dealIndex: number,
+): number {
+  return hashSeed(dealSeed, position.charCodeAt(0), dealIndex, 0x9e3779b1);
 }
 
 /* ------------------------------------------------------------------ *
@@ -97,6 +117,15 @@ export interface PlayAiOptions {
    * 缺省使用 `DEFAULT_PLAY_SCORE_WEIGHTS`，与历史行为完全一致。
    */
   weights?: PlayScoreWeights;
+  /**
+   * 完整出牌参数（权重 + 模式阈值）。传入时优先于 `weights`。
+   */
+  params?: PlayParams;
+  /**
+   * 可选的概率校准器。缺省不校准，行为与历史完全一致。
+   * 只影响概率估计，不改变规则、计分或合法性。
+   */
+  calibrators?: CalibratorSet;
   /**
    * 可选的牌情分析结果。缺省时由 `choosePlay` 基于同一公开观察即时计算。
    * 目前只用于同分候选的主要矛盾裁决，不改变主评分。
@@ -192,8 +221,61 @@ export function choosePlay(
   if (observation.legalCards.length === 1) return observation.legalCards[0];
 
   const knowledge = buildPublicKnowledge(observation);
-  const threat = estimateThreats(observation, knowledge);
-  return choosePolicyPlay(observation, knowledge, threat, options.weights, options.insight);
+  const threat = estimateThreats(
+    observation,
+    knowledge,
+    options.params?.mode,
+    options.calibrators,
+  );
+  return choosePolicyPlayDetailed(
+    observation,
+    knowledge,
+    threat,
+    options.params?.weights ?? options.weights,
+    options.insight,
+  ).card;
+}
+
+export interface PlayDecisionTrace {
+  card: number;
+  /** 按评分从高到低排序的全部合法牌候选。 */
+  candidates: CandidateBreakdown[];
+  /** 决策时使用的四方威胁概率，可用于 Brier 校准。 */
+  threat: ThreatModel;
+}
+
+/**
+ * 与 `choosePlay` 决策完全一致，并返回候选评分与威胁概率。
+ *
+ * 仅供离线评测、决策日志与校准使用；真实对局仍以 `choosePlay` 为准。
+ * 不读取任何隐藏信息，返回值只包含公开观察推导出的内容。
+ */
+export function choosePlayWithTrace(
+  input: PlayAiInput | PlayObservation,
+  options: PlayAiOptions = {},
+): PlayDecisionTrace {
+  const observation = isPlayObservation(input) ? input : observationFromLegacy(input);
+  if (observation.legalCards.length === 0) throw new Error('没有合法出牌');
+
+  const knowledge = buildPublicKnowledge(observation);
+  const threat = estimateThreats(
+    observation,
+    knowledge,
+    options.params?.mode,
+    options.calibrators,
+  );
+  if (observation.legalCards.length === 1) {
+    return { card: observation.legalCards[0], candidates: [], threat };
+  }
+
+  const decision = choosePolicyPlayDetailed(
+    observation,
+    knowledge,
+    threat,
+    options.params?.weights ?? options.weights,
+    options.insight,
+  );
+  return { card: decision.card, candidates: decision.ranked, threat };
 }
 
 /**

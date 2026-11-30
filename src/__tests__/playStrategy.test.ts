@@ -17,7 +17,7 @@ import {
   type SuitStatus,
   type Trick,
 } from '../models/game';
-import { choosePlay, recommendPlay } from '../core/ai';
+import { choosePlay, choosePlayWithTrace, recommendPlay } from '../core/ai';
 import {
   buildPlayObservation,
   type PlayObservation,
@@ -30,6 +30,7 @@ import {
   estimateCollectionProbabilities,
   estimateThreats,
   estimateTrickWinnerProbabilities,
+  sideSuitGrandSlamFactor,
 } from '../core/aiThreat';
 import {
   breakAllRedValueFactor,
@@ -2244,6 +2245,80 @@ describe('亮羊未落地时保留方片大牌', () => {
     expect([getCard(1, 12), getCard(1, 11)]).toContain(choosePlay(obs));
   });
 
+  it('下家已收变压器且羊未现身时，同伴领方块也要用 ♦A/K 先看住', () => {
+    const ownHand = [
+      getCard(1, 12), // ♦A
+      getCard(1, 11), // ♦K
+      getCard(1, 0), // ♦2
+      getCard(0, 0),
+      getCard(0, 1),
+      getCard(2, 0),
+      getCard(3, 0),
+      getCard(3, 1),
+    ];
+    const obs = observation({
+      self: 'N',
+      partner: 'S',
+      team: 'A',
+      opponentTeam: 'B',
+      ownHand,
+      ownOriginalHand: [...ownHand],
+      legalCards: [getCard(1, 12), getCard(1, 11), getCard(1, 0)],
+      handSizes: { S: 8, E: 8, N: 8, W: 8 },
+      // 羊未亮：没有证据表明它不在下家西家手里。
+      collected: { S: [], E: [], N: [], W: [TRANSFORMER] },
+      currentTrick: {
+        leader: 'S',
+        plays: [play('S', getCard(1, 3)), play('E', getCard(1, 4))], // 南 ♦5，东 ♦6
+        leadSuit: 1,
+        isFirstLed: false,
+        isLastToPlay: false,
+      },
+    });
+
+    // 抖动不应再把“看住”变成随机选择：多个采样种子都必须下 ♦A/K。
+    for (let seed = 1; seed <= 20; seed++) {
+      expect([getCard(1, 12), getCard(1, 11)]).toContain(
+        choosePlay({ ...obs, samplingSeed: seed }),
+      );
+    }
+  });
+
+  it('下家亮羊且已收变压器、自己只有 ♦A 时，也优先看住而不是保留', () => {
+    const ownHand = [
+      getCard(1, 12), // ♦A
+      getCard(1, 0), // ♦2
+      getCard(0, 0),
+      getCard(0, 1),
+      getCard(2, 0),
+      getCard(3, 0),
+      getCard(3, 1),
+      getCard(2, 1),
+    ];
+    const obs = observation({
+      self: 'N',
+      partner: 'S',
+      team: 'A',
+      opponentTeam: 'B',
+      ownHand,
+      ownOriginalHand: [...ownHand],
+      legalCards: [getCard(1, 12), getCard(1, 0)],
+      handSizes: { S: 8, E: 8, N: 8, W: 8 },
+      litCards: [SHEEP],
+      litBy: { [SHEEP]: 'W' },
+      collected: { S: [], E: [], N: [], W: [TRANSFORMER] },
+      currentTrick: {
+        leader: 'S',
+        plays: [play('S', getCard(1, 3)), play('E', getCard(1, 4))],
+        leadSuit: 1,
+        isFirstLed: false,
+        isLastToPlay: false,
+      },
+    });
+
+    expect(choosePlay(obs)).toBe(getCard(1, 12));
+  });
+
   it('同伴领明羊、下家持变压器且只剩一张牌时，北家仍用最大方块 ♦K 盖住', () => {
     const ownHand = [
       getCard(1, 11), // ♦K
@@ -2274,6 +2349,127 @@ describe('亮羊未落地时保留方片大牌', () => {
     });
 
     expect(choosePlay(obs)).toBe(getCard(1, 11));
+  });
+});
+
+describe('领出：羊归属不明时不轻易浪费同伴的方块大牌', () => {
+  const completedTrick: Trick = {
+    leader: 'S',
+    plays: [
+      play('S', getCard(0, 0)),
+      play('E', getCard(0, 1)),
+      play('N', getCard(0, 2)),
+      play('W', getCard(0, 3)),
+    ],
+    winner: 'S',
+    points: 0,
+    firstLedSuit: 0,
+    isFirstLed: true,
+  };
+
+  function leadObservation(ownHand: number[]): PlayObservation {
+    return observation({
+      ownHand,
+      ownOriginalHand: [...ownHand],
+      legalCards: [...ownHand],
+      handSizes: { S: ownHand.length, E: ownHand.length, N: ownHand.length, W: ownHand.length },
+      collected: {
+        S: [...completedTrick.plays.map((item) => item.card)],
+        E: [],
+        N: [],
+        W: [],
+      },
+      trickHistory: [completedTrick],
+      deal: { index: 3, leader: 'S', openingDeal: false },
+    });
+  }
+
+  it('羊未亮且归属不明时，不主动领小方块逼同伴交 ♦A/K/Q', () => {
+    // 这手牌在没有该惩罚时会领 ♦7（中间张峰值），加惩罚后改为领小红桃；
+    // 因此本用例能真正守住“不轻易浪费同伴方块大牌”的行为。
+    const ownHand = [
+      getCard(1, 3), // ♦5
+      getCard(1, 4), // ♦6
+      getCard(1, 5), // ♦7
+      getCard(0, 0), // ♣2
+      getCard(0, 1), // ♣3
+      getCard(0, 11), // ♣K
+      getCard(0, 12), // ♣A
+      getCard(2, 0), // ♥2
+      getCard(2, 1), // ♥3
+    ];
+    const obs = leadObservation(ownHand);
+
+    // 抖动不应再把“不轻易领方块”变成随机选择。
+    for (let seed = 1; seed <= 20; seed++) {
+      expect(getSuit(choosePlay({ ...obs, samplingSeed: seed }))).not.toBe(1);
+    }
+  });
+
+  it('亮猪急于卖出时，允许领小方块', () => {
+    const ownHand = [
+      getCard(1, 3), // ♦5
+      getCard(1, 4), // ♦6
+      getCard(1, 5), // ♦7
+      getCard(0, 0), // ♣2
+      getCard(0, 1), // ♣3
+      getCard(0, 11), // ♣K
+      getCard(0, 12), // ♣A
+      getCard(2, 0), // ♥2
+      PIG, // 自己亮猪
+    ];
+    const obs = observation({
+      ...leadObservation(ownHand),
+      litCards: [PIG],
+      litBy: { [PIG]: 'S' },
+    });
+
+    expect(getSuit(choosePlay(obs))).toBe(1);
+  });
+
+  it('手里只剩方块可领时仍允许领方块', () => {
+    const ownHand = [
+      getCard(1, 0), // ♦2
+      getCard(1, 3), // ♦5
+      getCard(1, 6), // ♦8
+      getCard(1, 8), // ♦10
+    ];
+    const obs = leadObservation(ownHand);
+
+    expect(getSuit(choosePlay(obs))).toBe(1);
+  });
+
+  it('羊的位置已经明确时，不再额外惩罚方块领出', () => {
+    // 东家亮羊：羊的归属已明确，不属于“羊未明”的惩罚范围。
+    const ownHand = [
+      getCard(1, 0), // ♦2
+      getCard(1, 4), // ♦6
+      getCard(0, 5), // ♣7
+      getCard(0, 7), // ♣9
+      getCard(3, 6), // ♠8
+      getCard(3, 7), // ♠9
+      getCard(2, 1), // ♥3
+      getCard(2, 3), // ♥5
+      getCard(2, 5), // ♥7
+    ];
+    const obs = observation({
+      ...leadObservation(ownHand),
+      litCards: [SHEEP],
+      litBy: { [SHEEP]: 'E' },
+    });
+    const { knowledge, threat } = threatFor(obs);
+
+    const diamondLead = scoreCandidateBreakdown(getCard(1, 0), obs, knowledge, threat);
+    const unknownObs = leadObservation(ownHand);
+    const unknown = threatFor(unknownObs);
+    const unknownDiamondLead = scoreCandidateBreakdown(
+      getCard(1, 0),
+      unknownObs,
+      unknown.knowledge,
+      unknown.threat,
+    );
+
+    expect(diamondLead.safetyValue).toBeGreaterThan(unknownDiamondLead.safetyValue);
   });
 });
 
@@ -2839,6 +3035,25 @@ describe('满贯概率：关键牌硬事实与难度', () => {
     expect(longThreat.seat.S.pGrandSlam).toBeGreaterThan(0.9);
   });
 
+  it('其他花色持有硬控制张时，满贯完成度获得加成但不超过全红概率', () => {
+    const weakObs = observation({
+      ownHand: [HEART_A, getCard(0, 0)],
+      handSizes: { S: 2, E: 11, N: 11, W: 11 },
+    });
+    const strongObs = observation({
+      ownHand: [HEART_A, getCard(0, 12), getCard(1, 12), getCard(3, 12)],
+      handSizes: { S: 4, E: 10, N: 10, W: 10 },
+    });
+    const weak = threatFor(weakObs);
+    const strong = threatFor(strongObs);
+    expect(sideSuitGrandSlamFactor('S', weak.knowledge)).toBe(1);
+    expect(sideSuitGrandSlamFactor('S', strong.knowledge)).toBeGreaterThan(1.2);
+    // 加成只作用于完成度，不能突破全红概率上限。
+    expect(strong.threat.seat.S.pGrandSlam).toBeLessThanOrEqual(
+      strong.threat.seat.S.pAllRed + 1e-12,
+    );
+  });
+
   it('持猪且黑桃短时，早期落猪仍可视为能收下，满贯概率高于后期', () => {
     const collected = { S: [SHEEP, TRANSFORMER, ...hearts12], E: [], N: [], W: [] };
     const base = {
@@ -3326,6 +3541,129 @@ describe('HAKQ + 无分小红桃：前三墩先大后小', () => {
     ];
     const chosen = choosePlay(heartFollowObservation(history));
     expect(chosen).toBe(getCard(2, 1));
+  });
+});
+
+describe('高全红牌型：先探路或先拔控张，不先送小红桃', () => {
+  const fillers = [
+    getCard(0, 0), getCard(0, 1), getCard(0, 2), getCard(0, 3),
+    getCard(1, 0), getCard(1, 1), getCard(1, 2),
+    getCard(3, 0),
+  ];
+
+  function openingObservation(hearts: number[]): PlayObservation {
+    const ownHand = [...hearts, ...fillers.slice(0, 13 - hearts.length)];
+    return observation({
+      self: 'N',
+      partner: 'S',
+      team: 'A',
+      opponentTeam: 'B',
+      ownHand,
+      ownOriginalHand: [...ownHand],
+      legalCards: [...ownHand],
+      handSizes: { S: 13, E: 13, N: 13, W: 13 },
+      currentTrick: {
+        leader: 'N',
+        plays: [],
+        leadSuit: null,
+        isFirstLed: false,
+        isLastToPlay: false,
+      },
+    });
+  }
+
+  it('HAK1073：首引 ♥10 探缺口，而不是先拔 A/K 或先送 ♥3', () => {
+    const obs = openingObservation([
+      HEART_A,
+      getCard(2, 11),
+      getCard(2, 8),
+      getCard(2, 5),
+      getCard(2, 1),
+    ]);
+    const { threat } = threatFor(obs);
+    expect(threat.seat.N.allRedShape?.probability ?? 0).toBeGreaterThan(0.15);
+    expect(choosePlay(obs)).toBe(getCard(2, 8));
+  });
+
+  it('HAKQ9 / HAKJ43：缺口正下方有中张时，先引那张探路', () => {
+    const nine = openingObservation([
+      HEART_A,
+      getCard(2, 11),
+      getCard(2, 10),
+      getCard(2, 7),
+    ]);
+    expect(choosePlay(nine)).toBe(getCard(2, 7));
+
+    const jack = openingObservation([
+      HEART_A,
+      getCard(2, 11),
+      getCard(2, 9),
+      getCard(2, 2),
+      getCard(2, 1),
+    ]);
+    expect(choosePlay(jack)).toBe(getCard(2, 9));
+  });
+
+  it('HAKQxx：缺口下方没有中张时，直接从 A/K/Q 开始拔', () => {
+    const obs = openingObservation([
+      HEART_A,
+      getCard(2, 11),
+      getCard(2, 10),
+      getCard(2, 3),
+      getCard(2, 2),
+    ]);
+    const chosen = choosePlay(obs);
+    expect(getSuit(chosen)).toBe(2);
+    expect(getRank(chosen)).toBeGreaterThanOrEqual(10);
+  });
+
+  it('HAKQJx：全红概率很高时按 A/K/Q/J 先拔，不先送 x', () => {
+    const obs = openingObservation([
+      HEART_A,
+      getCard(2, 11),
+      getCard(2, 10),
+      getCard(2, 9),
+      getCard(2, 0),
+    ]);
+    const { threat } = threatFor(obs);
+    expect(threat.seat.N.allRedShape?.probability ?? 0).toBeGreaterThan(0.7);
+    const chosen = choosePlay(obs);
+    expect(getSuit(chosen)).toBe(2);
+    expect(getRank(chosen)).toBeGreaterThanOrEqual(9);
+  });
+
+  it('防守方短红桃持 ♥Q 时，敌方接近全红则主动领 ♥Q 吃一圈', () => {
+    const heartQueen = getCard(2, 10);
+    const heartTwo = getCard(2, 0);
+    const ownHand = [
+      heartQueen,
+      heartTwo,
+      getCard(0, 3), getCard(0, 4), getCard(0, 5),
+      getCard(1, 3), getCard(1, 4),
+      getCard(3, 3), getCard(3, 4),
+    ];
+    const collectedHearts = Array.from({ length: 8 }, (_, rank) => getCard(2, rank));
+    const obs = observation({
+      self: 'N',
+      partner: 'S',
+      team: 'A',
+      opponentTeam: 'B',
+      ownHand,
+      ownOriginalHand: [...ownHand],
+      legalCards: [...ownHand],
+      handSizes: { S: 9, E: 5, N: 9, W: 9 },
+      collected: { S: [], E: collectedHearts, N: [], W: [] },
+      currentTrick: {
+        leader: 'N',
+        plays: [],
+        leadSuit: null,
+        isFirstLed: false,
+        isLastToPlay: false,
+      },
+    });
+    const { threat } = threatFor(obs);
+    expect(threat.modes).toContain('break-opp-allred');
+    expect(choosePlay(obs)).toBe(heartQueen);
   });
 });
 
@@ -4076,5 +4414,26 @@ describe('队内约定信号：变压器交给谁', () => {
     expect(
       recommendPlay(partnerGiveaway, { preferredCard: getCard(0, 12) }).reasons.join(' '),
     ).toContain('请求接走变压器');
+  });
+});
+
+describe('决策轨迹', () => {
+  it('choosePlayWithTrace 与 choosePlay 选牌一致，候选按分数排序且带威胁概率', () => {
+    const ownHand = [getCard(0, 12), getCard(0, 5), getCard(1, 7)];
+    const obs = observation({
+      ownHand,
+      ownOriginalHand: [...ownHand],
+      legalCards: [...ownHand],
+      handSizes: { S: 3, E: 13, N: 13, W: 13 },
+    });
+
+    const trace = choosePlayWithTrace(obs);
+    expect(trace.card).toBe(choosePlay(obs));
+    expect(trace.candidates.map((item) => item.card).sort()).toEqual([...ownHand].sort());
+    for (let i = 1; i < trace.candidates.length; i++) {
+      expect(trace.candidates[i - 1].total).toBeGreaterThanOrEqual(trace.candidates[i].total);
+    }
+    expect(trace.threat.seat.S.pAllRed).toBeGreaterThanOrEqual(0);
+    expect(trace.threat.seat.S.pAllRed).toBeLessThanOrEqual(1);
   });
 });

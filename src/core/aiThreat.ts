@@ -18,11 +18,25 @@ import {
 } from '../models/game';
 import type { PlayObservation } from './aiObservation';
 import {
+  type AllRedShapeEstimate,
+  estimateSelfAllRedFromKnowledge,
+} from './allRedProbability';
+import {
   type ConfirmedSeatState,
   type PublicKnowledge,
   collectedBy,
   isCollected,
 } from './aiKnowledge';
+import {
+  DEFAULT_PLAY_MODE_THRESHOLDS,
+  type PlayModeThresholds,
+} from './playParams';
+import {
+  applyCalibratorSet,
+  applyTemperatureToDistribution,
+  hasActiveCalibrators,
+  type CalibratorSet,
+} from './probabilityCalibration';
 
 export type ThreatMode =
   | 'normal'
@@ -61,6 +75,11 @@ export interface SeatThreat {
   confirmed: ConfirmedSeatState;
   /** 当前已收牌 + 期望未来收牌的粗略小计（变压器之前） */
   subtotalEstimate: number;
+  /**
+   * 仅本家：按红桃牌型计算的全红先验。
+   * 只在没有已亮红桃归属、没有红桃缺门、当前墩无红桃时提供。
+   */
+  allRedShape?: AllRedShapeEstimate;
 }
 
 export interface TeamThreat {
@@ -341,6 +360,36 @@ function pigSlamProbability(pos: Position, pPig: number, knowledge: PublicKnowle
   return clamp(Math.max(pPig, secure), 0, 1);
 }
 
+/**
+ * 副牌控制力对满贯完成度的加成。
+ *
+ * 红桃牌型决定“能不能收全红”，但收猪/羊/变压器需要主动安排出牌次序：
+ * 手里有副牌硬控制张（A，或在 A 已出后的 K/Q）时，本家可以随时抢回出牌权，
+ * 把关键牌留到自己能收的位置。反之，副牌全弱时即使红桃很好，也容易在被动
+ * 跟牌中把关键牌漏给对手。
+ *
+ * 只对本家生效：其他家的副牌结构不可见，不能用公开信息做同等强度的加成。
+ */
+export function sideSuitGrandSlamFactor(pos: Position, knowledge: PublicKnowledge): number {
+  if (pos !== knowledge.self) return 1;
+  let control = 0;
+  for (const suit of [0, 1, 3] as const) {
+    const cards = knowledge.ownHand.filter((card) => getSuit(card) === suit);
+    if (cards.length === 0) continue;
+    const top = cards.reduce((best, card) =>
+      getRank(card) > getRank(best) ? card : best,
+    );
+    const rank = getRank(top);
+    if (rank < 10) continue;
+    // 上面还有未见牌时只是“准控制张”，按一半权重计入。
+    const firm = unseenHigherCount(top, knowledge) === 0;
+    const base = rank >= 12 ? 1 : rank >= 11 ? 0.6 : 0.3;
+    control += firm ? base : base * 0.5;
+  }
+  // 最多把完成度抬高 35%，避免副牌好就无视红桃牌型的硬约束。
+  return 1 + Math.min(0.35, control * 0.12);
+}
+
 /** 其他家已经收到红桃或任意关键牌时，本家不可能再收满贯。 */
 function otherSeatBlocksGrandSlam(
   pos: Position,
@@ -571,6 +620,7 @@ function buildSeatThreat(
   );
 
   let pAllRed = 0;
+  let allRedShape: AllRedShapeEstimate | undefined;
   if (confirmed.hearts === 13) pAllRed = 1;
   else if (otherCollectedHearts) pAllRed = 0;
   else if (pendingHearts.length === 0) pAllRed = 0;
@@ -593,6 +643,17 @@ function buildSeatThreat(
     pAllRed = clamp(product, 0, 0.995);
   }
 
+  // 本家红桃牌型先验：逐张边际概率在“HAKQJx / HAKQxx”这类牌型上会严重
+  // 低估，因为它们没有考虑“其他三家红桃出完后，本家的小红桃可以 uncontested
+  // 收掉”。只在本家且信息干净时启用；其他家仍用逐牌估计。
+  if (pos === knowledge.self && !otherCollectedHearts && knowledge.tricksPlayed <= 3) {
+    const shape = estimateSelfAllRedFromKnowledge(knowledge);
+    if (shape) {
+      allRedShape = shape;
+      pAllRed = clamp(Math.max(pAllRed, shape.probability), 0, 0.995);
+    }
+  }
+
   const pPig = keyProbs.get(PIG)?.[pos] ?? 0;
   const pSheep = keyProbs.get(SHEEP)?.[pos] ?? 0;
   const pTransformer = keyProbs.get(TRANSFORMER)?.[pos] ?? 0;
@@ -607,7 +668,13 @@ function buildSeatThreat(
   // 其他家已经收到红桃、羊、变压器或猪时，本家也不可能再集齐全部关键牌。
   const pGrandSlam = otherSeatBlocksGrandSlam(pos, knowledge.confirmed)
     ? 0
-    : pAllRed * Math.pow(completion, 1.5);
+    : clamp(
+        pAllRed *
+          Math.pow(completion, 1.5) *
+          sideSuitGrandSlamFactor(pos, knowledge),
+        0,
+        pAllRed,
+      );
 
   const subtotalEstimate = seatSubtotalEstimate(
     pos,
@@ -658,6 +725,7 @@ function buildSeatThreat(
     confidence,
     confirmed,
     subtotalEstimate,
+    allRedShape,
   };
 }
 
@@ -816,6 +884,7 @@ function detectModes(
   opp: TeamThreat,
   remaining: RemainingAnalysis,
   knowledge: PublicKnowledge,
+  thresholds: PlayModeThresholds = DEFAULT_PLAY_MODE_THRESHOLDS,
 ): ThreatMode[] {
   const modes = new Set<ThreatMode>();
   const ownSeats = ALL_POSITIONS.filter((pos) => teamOf(pos) === knowledge.ownTeam);
@@ -831,14 +900,15 @@ function detectModes(
    * 因此其他家已有红桃/羊/变压器/猪时，不再按进度报警。
    */
   const nearSlam = (pos: Position) =>
-    seatThreat[pos].pGrandSlam > 0.25 ||
+    seatThreat[pos].pGrandSlam > thresholds.slamProbability ||
     (!otherSeatBlocksGrandSlam(pos, knowledge.confirmed) &&
-      seatThreat[pos].confirmed.keyCards >= 3 &&
-      seatThreat[pos].confirmed.hearts >= 6);
+      seatThreat[pos].confirmed.keyCards >= thresholds.slamConfirmedKeyCards &&
+      seatThreat[pos].confirmed.hearts >= thresholds.slamConfirmedHearts);
   /** 已收 8 张以上红桃且其他家一张未收，剩余红桃随时可能凑成全红。 */
   const nearAllRed = (pos: Position) =>
-    seatThreat[pos].pAllRed > 0.4 ||
-    (seatThreat[pos].confirmed.hearts >= 8 && !otherSeatHasHearts(pos));
+    seatThreat[pos].pAllRed > thresholds.allRedProbability ||
+    (seatThreat[pos].confirmed.hearts >= thresholds.allRedConfirmedHearts &&
+      !otherSeatHasHearts(pos));
 
   if (ownSeats.some(nearSlam)) {
     if (nearSlam(knowledge.self)) modes.add('own-slam');
@@ -872,27 +942,34 @@ function detectModes(
   const partnerTransformerKnown =
     partnerThreat.confirmed.transformer ||
     knowledge.knownHolders.get(TRANSFORMER) === knowledge.partner ||
-    partnerThreat.pTransformer >= 0.45;
+    partnerThreat.pTransformer >= thresholds.partnerTransformerProbability;
   const partnerPigRisk =
     remaining.pigRemaining && partnerTransformerKnown
       ? conditionalTransformerNegative(knowledge.partner, PIG, knowledge, seatThreat)
       : 0;
   if (
-    (partnerThreat.pTransformerNegative > 0.4 || partnerPigRisk > 0.4) &&
+    (partnerThreat.pTransformerNegative > thresholds.protectTransformerNegative ||
+      partnerPigRisk > thresholds.protectTransformerNegative) &&
     partnerThreat.pAllRed < 0.5 &&
     partnerThreat.pGrandSlam < 0.35
   ) {
     modes.add('protect-transformer');
   }
-  if (oppSeats.some((pos) => seatThreat[pos].pTransformerNegative > 0.4)) {
+  if (
+    oppSeats.some(
+      (pos) => seatThreat[pos].pTransformerNegative > thresholds.exploitTransformerNegative,
+    )
+  ) {
     modes.add('exploit-transformer');
   }
 
-  if (own.pPigAny > 0.5) modes.add('pig-evade');
-  if (opp.pPigAny > 0.6) modes.add('pig-maintain');
-  if (remaining.sheepRemaining && own.pSheepAny < 0.4) modes.add('sheep-contest');
-  if (own.pNegative1000 > 0.3) modes.add('danger-zone');
-  if (own.pPositive1000 > 0.5) modes.add('finish');
+  if (own.pPigAny > thresholds.pigEvadeProbability) modes.add('pig-evade');
+  if (opp.pPigAny > thresholds.pigMaintainProbability) modes.add('pig-maintain');
+  if (remaining.sheepRemaining && own.pSheepAny < thresholds.sheepContestProbability) {
+    modes.add('sheep-contest');
+  }
+  if (own.pNegative1000 > thresholds.dangerZoneProbability) modes.add('danger-zone');
+  if (own.pPositive1000 > thresholds.finishProbability) modes.add('finish');
   if (remaining.highRiskEndgame) modes.add('high-risk-endgame');
   if (remaining.highValueEndgame) modes.add('high-value-endgame');
 
@@ -900,8 +977,79 @@ function detectModes(
   return MODE_PRIORITY.filter((mode) => modes.has(mode));
 }
 
+function clampProbability(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(1, value));
+}
+
+/** 若某家已是硬事实 1，其余归零；否则按和归一化。 */
+function normalizeAcrossSeats(values: number[]): number[] {
+  const hardIndex = values.findIndex((value) => value >= 1 - 1e-9);
+  if (hardIndex >= 0) return values.map((_, index) => (index === hardIndex ? 1 : 0));
+  const sum = values.reduce((total, value) => total + value, 0);
+  if (sum <= 0) return values;
+  return values.map((value) => clampProbability(value / sum));
+}
+
+/** 互斥事件只允许向下缩放，避免把低概率整体抬高。 */
+function normalizeDown(values: number[]): number[] {
+  const hardIndex = values.findIndex((value) => value >= 1 - 1e-9);
+  if (hardIndex >= 0) return values.map((_, index) => (index === hardIndex ? 1 : 0));
+  const sum = values.reduce((total, value) => total + value, 0);
+  if (sum <= 1) return values;
+  return values.map((value) => clampProbability(value / sum));
+}
+
+/**
+ * 一致性修复：逐事件校准后，重新满足概率约束。
+ *
+ * 1. 猪/羊/变压器在四家之间归一化；
+ * 2. 全红、满贯在四家之间互斥，满贯不超过全红；
+ * 3. 子事件不超过父事件；
+ * 4. 团队事件由修复后的座位概率重新汇总。
+ */
+export function repairCalibratedThreats(
+  seat: Record<Position, SeatThreat>,
+): void {
+  const keyFields: Array<'pPig' | 'pSheep' | 'pTransformer'> = [
+    'pPig',
+    'pSheep',
+    'pTransformer',
+  ];
+  for (const field of keyFields) {
+    const values = normalizeAcrossSeats(ALL_POSITIONS.map((pos) => seat[pos][field]));
+    ALL_POSITIONS.forEach((pos, index) => {
+      seat[pos][field] = values[index];
+    });
+  }
+
+  const allRed = normalizeDown(ALL_POSITIONS.map((pos) => seat[pos].pAllRed));
+  ALL_POSITIONS.forEach((pos, index) => {
+    seat[pos].pAllRed = allRed[index];
+  });
+
+  const slam = normalizeDown(
+    ALL_POSITIONS.map((pos) => Math.min(seat[pos].pGrandSlam, seat[pos].pAllRed)),
+  );
+  ALL_POSITIONS.forEach((pos, index) => {
+    const threat = seat[pos];
+    threat.pGrandSlam = slam[index];
+    threat.pTransformerNegative = Math.min(
+      threat.pTransformerNegative,
+      threat.pTransformer,
+    );
+    threat.pTransformerTrap = Math.min(threat.pTransformerTrap, threat.pTransformer);
+    threat.pEffectivePig = Math.min(threat.pEffectivePig, threat.pPig);
+  });
+}
+
 /** 估计四方动态概率与当前策略模式。 */
-export function estimateThreats(obs: PlayObservation, knowledge: PublicKnowledge): ThreatModel {
+export function estimateThreats(
+  obs: PlayObservation,
+  knowledge: PublicKnowledge,
+  thresholds: PlayModeThresholds = DEFAULT_PLAY_MODE_THRESHOLDS,
+  calibrators?: CalibratorSet,
+): ThreatModel {
   const keyCards = [PIG, SHEEP, TRANSFORMER, HEART_A];
   const keyProbs = new Map<number, Record<Position, number>>();
   for (const card of keyCards) {
@@ -919,12 +1067,47 @@ export function estimateThreats(obs: PlayObservation, knowledge: PublicKnowledge
     seat[pos] = buildSeatThreat(pos, knowledge, keyProbs, pendingHearts, heartProbs);
   }
 
+  if (hasActiveCalibrators(calibrators)) {
+    for (const pos of ALL_POSITIONS) {
+      const threat = seat[pos];
+      threat.pAllRed = applyCalibratorSet(calibrators, 'allRed', threat.pAllRed);
+      threat.pGrandSlam = applyCalibratorSet(calibrators, 'slam', threat.pGrandSlam);
+    }
+
+    // 猪/羊/变压器是四家互斥事件：温度缩放必须联合处理四家，
+    // 否则逐家校准后再归一化会互相抵消。
+    const keyTargets = [
+      ['pig', 'pPig'],
+      ['sheep', 'pSheep'],
+      ['transformer', 'pTransformer'],
+    ] as const;
+    for (const [target, field] of keyTargets) {
+      const calibrator = calibrators?.[target];
+      if (calibrator?.kind === 'temperature') {
+        const values = ALL_POSITIONS.map((pos) => seat[pos][field]);
+        const calibrated = applyTemperatureToDistribution(
+          values,
+          calibrator.temperature,
+        );
+        ALL_POSITIONS.forEach((pos, index) => {
+          seat[pos][field] = calibrated[index];
+        });
+      } else {
+        for (const pos of ALL_POSITIONS) {
+          seat[pos][field] = applyCalibratorSet(calibrators, target, seat[pos][field]);
+        }
+      }
+    }
+
+    repairCalibratedThreats(seat);
+  }
+
   const ownSeats = ALL_POSITIONS.filter((pos) => teamOf(pos) === obs.team);
   const oppSeats = ALL_POSITIONS.filter((pos) => teamOf(pos) === obs.opponentTeam);
   const own = aggregateTeam(ownSeats, seat, knowledge, obs.team);
   const opp = aggregateTeam(oppSeats, seat, knowledge, obs.opponentTeam);
   const remaining = analyzeRemainingCards(knowledge);
-  const modes = detectModes(seat, own, opp, remaining, knowledge);
+  const modes = detectModes(seat, own, opp, remaining, knowledge, thresholds);
 
   return { seat, own, opp, modes, remaining };
 }

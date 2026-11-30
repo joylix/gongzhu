@@ -590,12 +590,43 @@ function applyPracticalOverrides(
   return LIGHT_KEYS.filter((key) => selected.includes(key));
 }
 
-/**
- * 计算一次亮牌决策。
- * 返回的 cards 已经过滤“非本人持有/全局已亮/硬禁止”，可直接提交。
- */
-export function decideLights(input: LightDecisionInput): LightDecision {
-  const rule = input.rule ?? getActiveLightRule();
+/** 亮牌规划：采样前的全部确定性中间结果。 */
+export interface LightPlan {
+  flag: LightFlag;
+  x: number;
+  sMe: number;
+  sOp: number;
+  nMax: number;
+  pBase: LightKeyValues;
+  fCard: Partial<LightKeyValues>;
+  fSlam: Partial<LightKeyValues>;
+  pRaw: Partial<LightKeyValues>;
+  fMutex: number;
+  pEff: Partial<LightKeyValues>;
+  /** 已通过模块 D 阈值、但仍需采样的候选集合。 */
+  set: LightKey[];
+  candidates: LightKey[];
+  practical: PracticalEvaluation;
+}
+
+/** 反事实表需要的“某种采样结果 → 最终提交”的概率条目。 */
+export interface LightSubsetProbability {
+  keys: LightKey[];
+  cards: number[];
+  probability: number;
+}
+
+/** 公开分支分类，供离线评估按 normal/gamble/desperate/rush 分层。 */
+export function classifyLightBranch(x: number, rule: LightRuleConfig): LightFlag {
+  return classifyBranch(x, rule);
+}
+
+/** 关键牌到亮牌键的映射；非关键牌返回 undefined。 */
+export function lightKeyOfCard(card: number): LightKey | undefined {
+  return LIGHT_KEYS.find((key) => KEY_TO_CARD[key] === card);
+}
+
+function prepareLightPlan(input: LightDecisionInput, rule: LightRuleConfig): LightPlan {
   const sMe = clamp(input.teamSmallScore / rule.meta.s_ref, -1, 1);
   const sOp = clamp(input.opponentSmallScore / rule.meta.s_ref, -1, 1);
   const x = clamp(
@@ -695,21 +726,50 @@ export function decideLights(input: LightDecisionInput): LightDecision {
   const pEff: Partial<LightKeyValues> = {};
   for (const key of set) pEff[key] = clamp((pRaw[key] ?? 0) * fMutex, 0, 1);
 
-  const final: LightKey[] = [];
-  for (const key of set) {
-    if (final.length >= nMax) break;
-    if (rule.sampling.mode === 'threshold') {
-      if ((pEff[key] ?? 0) >= rule.module_d.threshold[flag][key]) final.push(key);
-      continue;
-    }
-    const random = deriveRandom(input.dealSeed ?? 0, input.position, input.dealIndex, key);
-    if (random <= (pEff[key] ?? 0)) final.push(key);
-  }
+  return {
+    flag,
+    x,
+    sMe,
+    sOp,
+    nMax,
+    pBase,
+    fCard,
+    fSlam,
+    pRaw,
+    fMutex,
+    pEff,
+    set,
+    candidates,
+    practical,
+  };
+}
 
-  let adjusted = applyPostAdjust(final, input.hand, rule, x, nMax, candidates);
+interface AppliedLightPlan {
+  keys: LightKey[];
+  cards: number[];
+  pEff: Partial<LightKeyValues>;
+}
+
+/** 把某次采样结果套用模块 D 后置修正与模块 E 强制/否决。 */
+function applyLightPlan(
+  plan: LightPlan,
+  sampled: LightKey[],
+  input: LightDecisionInput,
+  rule: LightRuleConfig,
+): AppliedLightPlan {
+  const pEff: Partial<LightKeyValues> = { ...plan.pEff };
+  const alreadyLit = new Set(input.litCards ?? []);
+  let adjusted = applyPostAdjust(
+    sampled,
+    input.hand,
+    rule,
+    plan.x,
+    plan.nMax,
+    plan.candidates,
+  );
 
   if (rule.module_e.enabled) {
-    adjusted = applyPracticalOverrides(adjusted, practical, nMax, pEff);
+    adjusted = applyPracticalOverrides(adjusted, plan.practical, plan.nMax, pEff);
   } else {
     // V1.0 兼容：5 张红桃含 ♥A 时直接亮 ♥A（己方小分 ≤ -800 时除外）。
     const heartsInHand = cardsOfSuit(input.hand, 2);
@@ -722,7 +782,7 @@ export function decideLights(input: LightDecisionInput): LightDecision {
             delete pEff.hA;
           }
         }
-      } else if (!adjusted.includes('hA') && adjusted.length < nMax) {
+      } else if (!adjusted.includes('hA') && adjusted.length < plan.nMax) {
         adjusted.push('hA');
         pEff.hA = 1;
       }
@@ -730,32 +790,118 @@ export function decideLights(input: LightDecisionInput): LightDecision {
   }
 
   return {
-    cards: adjusted.map((key) => KEY_TO_CARD[key]),
     keys: adjusted,
+    cards: adjusted.map((key) => KEY_TO_CARD[key]),
+    pEff,
+  };
+}
+
+/**
+ * 计算一次亮牌决策。
+ * 返回的 cards 已经过滤“非本人持有/全局已亮/硬禁止”，可直接提交。
+ */
+export function decideLights(input: LightDecisionInput): LightDecision {
+  const rule = input.rule ?? getActiveLightRule();
+  const plan = prepareLightPlan(input, rule);
+  const final: LightKey[] = [];
+  for (const key of plan.set) {
+    if (final.length >= plan.nMax) break;
+    if (rule.sampling.mode === 'threshold') {
+      if ((plan.pEff[key] ?? 0) >= rule.module_d.threshold[plan.flag][key]) final.push(key);
+      continue;
+    }
+    const random = deriveRandom(input.dealSeed ?? 0, input.position, input.dealIndex, key);
+    if (random <= (plan.pEff[key] ?? 0)) final.push(key);
+  }
+
+  const applied = applyLightPlan(plan, final, input, rule);
+
+  return {
+    cards: applied.cards,
+    keys: applied.keys,
     debug: {
-      flag,
-      x: round(x),
-      sMe: round(sMe),
-      sOp: round(sOp),
-      P_base: mapValues(pBase, round),
-      F_card: mapValues(fCard, round),
-      F_slam: mapValues(fSlam, round),
-      P_raw: mapValues(pRaw, round),
-      F_mutex: round(fMutex),
-      P_eff: mapValues(pEff, round),
-      threshold: mapValues(rule.module_d.threshold[flag], round),
-      candidates,
-      final: adjusted,
+      flag: plan.flag,
+      x: round(plan.x),
+      sMe: round(plan.sMe),
+      sOp: round(plan.sOp),
+      P_base: mapValues(plan.pBase, round),
+      F_card: mapValues(plan.fCard, round),
+      F_slam: mapValues(plan.fSlam, round),
+      P_raw: mapValues(plan.pRaw, round),
+      F_mutex: round(plan.fMutex),
+      P_eff: mapValues(applied.pEff, round),
+      threshold: mapValues(rule.module_d.threshold[plan.flag], round),
+      candidates: plan.candidates,
+      final: applied.keys,
       practical: {
-        profile: practical.profile,
-        vetoed: [...practical.vetoed],
-        allowed: [...practical.allowed],
-        forced: practical.forced.map((item) => item.key),
-        floors: mapValues(practical.factorFloors, round),
-        notes: practical.notes,
+        profile: plan.practical.profile,
+        vetoed: [...plan.practical.vetoed],
+        allowed: [...plan.practical.allowed],
+        forced: plan.practical.forced.map((item) => item.key),
+        floors: mapValues(plan.practical.factorFloors, round),
+        notes: plan.practical.notes,
       },
     },
   };
+}
+
+/**
+ * 枚举亮牌规则在给定输入下所有可能提交的子集及其概率。
+ *
+ * 与 `decideLights` 使用同一套规划与后置修正；random 采样模式下按
+ * 每个候选牌的独立伯努利事件精确展开，threshold 模式只有一个结果。
+ * 返回结果按 LIGHT_KEYS 顺序规范化，概率之和为 1。
+ */
+export function enumerateLightSubsets(input: LightDecisionInput): LightSubsetProbability[] {
+  const rule = input.rule ?? getActiveLightRule();
+  const plan = prepareLightPlan(input, rule);
+  const totals = new Map<string, LightSubsetProbability>();
+
+  const addOutcome = (sampled: LightKey[], probability: number): void => {
+    if (!(probability > 0)) return;
+    const applied = applyLightPlan(plan, sampled, input, rule);
+    const order = (key: LightKey): number => LIGHT_KEYS.indexOf(key);
+    const keys = [...applied.keys].sort((a, b) => order(a) - order(b));
+    const id = keys.join('+');
+    const existing = totals.get(id);
+    if (existing) {
+      existing.probability += probability;
+    } else {
+      totals.set(id, {
+        keys,
+        cards: keys.map((key) => KEY_TO_CARD[key]),
+        probability,
+      });
+    }
+  };
+
+  if (rule.sampling.mode === 'threshold') {
+    const sampled: LightKey[] = [];
+    for (const key of plan.set) {
+      if (sampled.length >= plan.nMax) break;
+      if ((plan.pEff[key] ?? 0) >= rule.module_d.threshold[plan.flag][key]) {
+        sampled.push(key);
+      }
+    }
+    addOutcome(sampled, 1);
+  } else {
+    const walk = (index: number, sampled: LightKey[], probability: number): void => {
+      if (sampled.length >= plan.nMax || index >= plan.set.length) {
+        addOutcome(sampled, probability);
+        return;
+      }
+      const key = plan.set[index];
+      const p = clamp(plan.pEff[key] ?? 0, 0, 1);
+      if (p > 0) walk(index + 1, [...sampled, key], probability * p);
+      if (p < 1) walk(index + 1, sampled, probability * (1 - p));
+    };
+    walk(0, [], 1);
+  }
+
+  return [...totals.values()].sort((a, b) => {
+    if (a.keys.length !== b.keys.length) return a.keys.length - b.keys.length;
+    return a.keys.join('+').localeCompare(b.keys.join('+'));
+  });
 }
 
 function mapValues(

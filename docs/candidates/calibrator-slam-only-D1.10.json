@@ -1,0 +1,28 @@
+{
+ "version": "calibrator-v1",
+ "targets": {
+  "allRed": {
+   "kind": "identity",
+   "samples": 0
+  },
+  "slam": {
+   "kind": "platt",
+   "a": 1.303527272364299,
+   "b": -0.3232792988441498,
+   "samples": 24256
+  },
+  "pig": {
+   "kind": "identity",
+   "samples": 0
+  },
+  "sheep": {
+   "kind": "identity",
+   "samples": 0
+  },
+  "transformer": {
+   "kind": "identity",
+   "samples": 0
+  }
+ },
+ "id": "calibrator-slam-only-D1.10"
+}

@@ -1,0 +1,29 @@
+{
+ "version": "calibrator-v1",
+ "targets": {
+  "allRed": {
+   "kind": "identity",
+   "samples": 0
+  },
+  "slam": {
+   "kind": "identity",
+   "samples": 0
+  },
+  "pig": {
+   "kind": "temperature",
+   "temperature": 2.461514594685808,
+   "samples": 361408
+  },
+  "sheep": {
+   "kind": "temperature",
+   "temperature": 8.635522594717331,
+   "samples": 437728
+  },
+  "transformer": {
+   "kind": "temperature",
+   "temperature": 1.6111921279303267,
+   "samples": 317572
+  }
+ },
+ "id": "calibrator-nonrare-only-D1.10"
+}

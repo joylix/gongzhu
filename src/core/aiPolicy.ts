@@ -42,6 +42,10 @@ import {
   readTeamSignals,
   type TeamSignalRead,
 } from './aiSignals';
+import {
+  DEFAULT_PLAY_SCORE_WEIGHTS,
+  type PlayScoreWeights,
+} from './playParams';
 
 function clamp(value: number, min = 0, max = 1): number {
   return Math.max(min, Math.min(max, value));
@@ -579,6 +583,107 @@ function heartProbePlayValue(
     if (rank === 12) base = 55;
   }
   return leading ? base * 0.6 : base;
+}
+
+/**
+ * 高全红牌型的首引顺序。
+ *
+ * 用户实战要求：
+ * - HAK1073 / HAKQ10 / HAKJxx 这类“上面有缺口”的牌型，首张用缺口正下方
+ *   的中间张探路（例如 ♥10）。若敌方用 Q/J 盖住，就放弃全红、以后把小 h
+ *   垫掉；若没人盖，再继续用 A/K 控局。
+ * - HAKQxx / HAKQJx 这类缺口下方没有可探的中张，或全红概率已经很高时，
+ *   直接从 A/K/Q 往下拔，不要先送小红桃。
+ *
+ * 只在前 3 个红桃墩内生效，并让位给“敌方全红/满贯”的破局主线。
+ */
+function heartShapeLeadValue(
+  card: number,
+  obs: PlayObservation,
+  knowledge: PublicKnowledge,
+  threat: ThreatModel,
+): number {
+  if (obs.currentTrick.plays.length !== 0) return 0;
+  if (getSuit(card) !== 2) return 0;
+  if (knowledge.tricksPlayed > 6) return 0;
+  if (completedHeartTricks(obs) >= 3) return 0;
+  if (heartProbePlan(obs)) return 0;
+  if (hasMode(threat, 'break-opp-allred') || hasMode(threat, 'break-opp-slam')) return 0;
+
+  const shape = threat.seat[obs.self].allRedShape;
+  if (!shape || shape.ownHeartCount < 4) return 0;
+  if (shape.probability < 0.12) return 0;
+
+  const rank = getRank(card);
+  // 缺口正下方的“中张”才值得探路；♥5 以下去探路等于直接送红桃。
+  const probe = shape.probe;
+  const canProbe =
+    probe !== null &&
+    getRank(probe) >= 6 &&
+    shape.probability < 0.65;
+
+  if (canProbe) {
+    if (card === probe) return 120;
+    // 探路张上方的 A/K/Q 先留住：先拔它们不会逼出缺口大牌，
+    // 反而浪费了本可以盖住缺口张的控制力。
+    if (rank > getRank(probe)) return -95;
+    return -100;
+  }
+
+  // 没有可探的中张：按 A/K/Q/J 从大到小拔；小红桃留到最后。
+  if (rank >= 9) return 70;
+  return -110;
+}
+
+/**
+ * 防守方“及时吃一圈红桃”的破全红价值。
+ *
+ * 用户实战原则：自己红桃很短（少于 4 张）且手里有 ♥Q/♥J 时，如果敌方正在
+ * 收全红，主动用这张红桃赢下一墩，看似吃进负分，实则拆掉敌方的全红，
+ * 避免最坏结果（敌方全红后红桃反转，自己短红桃反而被记成“没帮忙”）。
+ *
+ * 只在敌方全红压力明显、己方/同伴没有全红路线时生效。
+ */
+function defensiveHeartBreakValue(
+  card: number,
+  obs: PlayObservation,
+  knowledge: PublicKnowledge,
+  threat: ThreatModel,
+  pWin: Record<Position, number>,
+): number {
+  if (getSuit(card) !== 2) return 0;
+  const originalHearts = obs.ownOriginalHand.filter((held) => getSuit(held) === 2);
+  if (originalHearts.length >= 4) return 0;
+  const rank = getRank(card);
+  if (rank < 9) return 0;
+
+  const oppAllRedRisk = Math.max(
+    threat.opp.pAllRedAny,
+    threat.opp.maxAllRedProgress * 0.9,
+  );
+  const breaking =
+    hasMode(threat, 'break-opp-allred') ||
+    hasMode(threat, 'break-opp-slam') ||
+    oppAllRedRisk >= 0.2;
+  if (!breaking) return 0;
+  if (
+    allRedPressure(threat, obs.self) > 0.3 ||
+    allRedPressure(threat, obs.partner) > 0.3
+  ) {
+    return 0;
+  }
+
+  const leading = obs.currentTrick.plays.length === 0;
+  if (leading) {
+    // 主动领出时只鼓励 Q/J：A/K 还要留给后续控局，不能为了破全红提前打光。
+    if (rank !== 9 && rank !== 10) return 0;
+    return 45 + 35 * oppAllRedRisk;
+  }
+
+  // 跟牌时必须确实能吃到这一墩，否则只是把红桃送给敌方目标。
+  const selfWin = pWin[obs.self] ?? 0;
+  if (selfWin < 0.35 && knowledge.currentWinner !== obs.self) return 0;
+  return (rank === 9 || rank === 10 ? 55 : 40) * (0.6 + 0.4 * oppAllRedRisk);
 }
 
 function bestSlamTarget(
@@ -1992,6 +2097,70 @@ function downstreamSheepCoverValue(
 }
 
 /**
+ * 同伴领方块、自己第三家、下家最后一手可能落羊时的“先看住”。
+ *
+ * 用户规则：只要没有证据表明羊不在下家，尤其是下家已经收了变压器，
+ * 同伴出方块时自己必须用能压住 ♦Q 的方块把下家挡在外面；不能为了
+ * “保留 ♦A 控制张”或“不抢同伴的墩”而放小牌。下家最后一手若用羊
+ * 赢墩，变压器会把 +100/+200 放大，代价远高于提前交掉一张控制张。
+ *
+ * 只奖励“刚好够用”的最小方块（> ♦Q 且 > 当前最大牌），保留更大的
+ * 控制张；下家已硬缺方块时羊不可能赢墩，不奖励。
+ */
+function downstreamSheepPreCoverValue(
+  card: number,
+  obs: PlayObservation,
+  knowledge: PublicKnowledge,
+  threat: ThreatModel,
+): number {
+  // 自己必须是第三家，下家才是本墩最后一手。
+  if (obs.currentTrick.plays.length !== 2) return 0;
+  if (knowledge.currentLeadSuit !== 1) return 0;
+  if (obs.currentTrick.plays[0].position !== obs.partner) return 0;
+  if (getSuit(card) !== 1) return 0;
+  if (!knowledge.keyCards.sheep.remaining) return 0;
+
+  const next = nextPosition(obs.self);
+  if (isOwnTeam(next, obs)) return 0;
+  if (knowledge.handSizes[next] <= 0) return 0;
+  if (knowledge.voids[next][1]) return 0;
+
+  const holder =
+    knowledge.litBy[SHEEP] ??
+    knowledge.knownHolders.get(SHEEP) ??
+    knowledge.keyCards.sheep.knownHolder ??
+    null;
+  // 已确认羊在别家，不需要防下家。
+  if (holder !== null && holder !== next) return 0;
+
+  if (knowledge.currentBestCard === null) return 0;
+  if (getRank(knowledge.currentBestCard) >= getRank(SHEEP)) return 0;
+  if (getRank(card) <= getRank(SHEEP)) return 0;
+  if (getRank(card) <= getRank(knowledge.currentBestCard)) return 0;
+
+  // 只奖励最小够用的方块，避免手里有 ♦A/K 时把 ♦A 也一起推出去。
+  const sufficient = knowledge.ownHand
+    .filter(
+      (held) =>
+        getSuit(held) === 1 &&
+        getRank(held) > getRank(SHEEP) &&
+        getRank(held) > getRank(knowledge.currentBestCard!),
+    )
+    .sort((a, b) => getRank(a) - getRank(b));
+  if (sufficient.length === 0 || card !== sufficient[0]) return 0;
+
+  const transformerRisk = threat.seat[next].confirmed.transformer
+    ? 1
+    : clamp(threat.seat[next].pTransformer, 0, 1);
+  const sheepRisk = holder === next ? 1 : clamp(threat.seat[next].pSheep, 0, 1);
+  // 没有证据时也按“下家可能持羊”处理；下家有变压器时权重更高。
+  const risk = Math.max(sheepRisk, holder === next ? 1 : transformerRisk * 0.8);
+
+  // 足以覆盖保留控制张的 -22 与“抢同伴墩”的 -12，并留下明确正收益。
+  return 12 + 20 * risk;
+}
+
+/**
  * 搭档可能持猪且持变压器时，自己 ♠K/♠A 作为“接猪保护张”的风险权重。
  *
  * 猪在搭档手里时，若搭档同时有变压器，猪的负分会被 ×2/×4。自己保留
@@ -2219,6 +2388,46 @@ function spadeSignalLeadValue(
 }
 
 /**
+ * 羊的归属未明确时，主动领方块会逼同伴交出一张方块大牌（♦A/K/Q）来看住羊。
+ *
+ * 用户规则：只要没有证据表明羊在哪一家，就不要轻易从手里领方块；低方块
+ * 尤其如此，因为同伴必须用 ♦A/K/Q 压住下家可能的落羊。例外：
+ * - 手里只剩方块可领；
+ * - 当前主要矛盾已经是己方/同伴收全红；
+ * - 手里有亮猪，正急着把猪卖出去。
+ *
+ * 只惩罚压不住 ♦Q 的方块；领 ♦A/K 本身已经是控制张，不会再逼同伴交大牌。
+ */
+function ambiguousSheepDiamondLeadPenalty(
+  card: number,
+  obs: PlayObservation,
+  knowledge: PublicKnowledge,
+  threat: ThreatModel,
+): number {
+  if (obs.currentTrick.plays.length !== 0) return 0;
+  if (getSuit(card) !== 1) return 0;
+  if (card === SHEEP) return 0;
+  if (!knowledge.keyCards.sheep.remaining) return 0;
+
+  const holder =
+    knowledge.litBy[SHEEP] ??
+    knowledge.knownHolders.get(SHEEP) ??
+    knowledge.keyCards.sheep.knownHolder ??
+    null;
+  if (holder !== null) return 0;
+
+  if (hasMode(threat, 'own-allred') || hasMode(threat, 'partner-allred')) return 0;
+  if (knowledge.ownHand.includes(PIG) && knowledge.litCards.includes(PIG)) return 0;
+
+  // 已经只剩方块可领时，惩罚对所有候选相同，没有实际意义。
+  if (!knowledge.ownHand.some((held) => getSuit(held) !== 1)) return 0;
+
+  // 只有自己压不住 ♦Q 的方块，才会逼同伴交 ♦A/K/Q。
+  if (getRank(card) > getRank(SHEEP)) return 0;
+  return -16;
+}
+
+/**
  * 同伴未亮羊时，持 ♦A + ♦K 且方块 ≥4 张，第一次领出 ♦A 表示还有 ♦K。
  * 这是公开的控牌信号，方便同伴判断方块是否安全。
  */
@@ -2393,6 +2602,7 @@ function leadSafety(
     }
   }
   value += sheepControlLeadValue(card, obs, knowledge);
+  value += ambiguousSheepDiamondLeadPenalty(card, obs, knowledge, threat);
   value += litSheepDiamondRetentionValue(card, obs, knowledge, 0);
   value += partnerLitSheepDiamondSignalLeadValue(card, obs, knowledge);
   value += openingSpadeProbeValue(card, knowledge, threat);
@@ -2428,6 +2638,8 @@ function leadSafety(
     value += allRedSweepLeadValue(card, obs, knowledge);
     value += heartProbeRetentionValue(card, obs, knowledge);
     value += heartProbePlayValue(card, obs, knowledge, threat);
+    value += heartShapeLeadValue(card, obs, knowledge, threat);
+    value += defensiveHeartBreakValue(card, obs, knowledge, threat, pWin);
     value += heartTopDownValue(card, obs, knowledge, threat);
     value += 12 * allRedPressure * breakAllRedFactor;
     value += 10 * slamPressure;
@@ -2496,6 +2708,7 @@ function followSafety(
   value += lostSheepDisposalValue(card, pWin, obs, knowledge, threat);
   value += litSheepDiamondRetentionValue(card, obs, knowledge, points);
   value += downstreamSheepCoverValue(card, obs, knowledge, threat);
+  value += downstreamSheepPreCoverValue(card, obs, knowledge, threat);
   value += partnerPigCoverRetentionValue(card, obs, knowledge, threat);
   value += sheepSignalPlayValue(card, obs, knowledge, signals);
   value += partnerClubControlFollowValue(card, obs, knowledge, threat, pWin, signals);
@@ -2568,6 +2781,7 @@ function followSafety(
     }
     value += heartProbeRetentionValue(card, obs, knowledge);
     value += heartProbePlayValue(card, obs, knowledge, threat);
+    value += defensiveHeartBreakValue(card, obs, knowledge, threat, pWin);
     value += heartMiddleFollowValue(card, obs, knowledge, threat);
     value += heartTopDownValue(card, obs, knowledge, threat);
   }
@@ -2918,34 +3132,11 @@ function endgameLineValue(
 }
 
 /**
- * 出牌评分的线性组合权重。
- *
- * 默认值与历史硬编码完全一致，因此任何调用方不传权重时行为不变。
- * 权重只重新组合这些已有特征，不修改评分公式本身。
+ * 出牌评分权重已外置到 `playParams.ts`。
+ * 这里保留 re-export，兼容既有调用方与测试。
  */
-export interface PlayScoreWeights {
-  trickValue: number;
-  threatValue: number;
-  partnerValue: number;
-  contextValue: number;
-  retentionValue: number;
-  heartAValue: number;
-  safetyValue: number;
-  futureValue: number;
-  jitterValue: number;
-}
-
-export const DEFAULT_PLAY_SCORE_WEIGHTS: Readonly<PlayScoreWeights> = Object.freeze({
-  trickValue: 1,
-  threatValue: 1.35,
-  partnerValue: 1,
-  contextValue: 1,
-  retentionValue: 1,
-  heartAValue: 1,
-  safetyValue: 1,
-  futureValue: 1,
-  jitterValue: 1,
-});
+export { DEFAULT_PLAY_SCORE_WEIGHTS };
+export type { PlayScoreWeights };
 
 export interface CandidateBreakdown {
   card: number;
@@ -3115,12 +3306,32 @@ export function choosePolicyPlay(
   weights: PlayScoreWeights = DEFAULT_PLAY_SCORE_WEIGHTS,
   insight?: SeatInsight,
 ): number {
+  return choosePolicyPlayDetailed(obs, knowledge, threat, weights, insight).card;
+}
+
+export interface PolicyPlayDecision {
+  card: number;
+  /** 按总分从高到低排序的全部合法牌候选。 */
+  ranked: CandidateBreakdown[];
+}
+
+/**
+ * 与 `choosePolicyPlay` 完全一致，但同时返回排序后的候选明细，
+ * 供决策日志、反事实重放与离线学习使用。
+ */
+export function choosePolicyPlayDetailed(
+  obs: PlayObservation,
+  knowledge: PublicKnowledge,
+  threat: ThreatModel,
+  weights: PlayScoreWeights = DEFAULT_PLAY_SCORE_WEIGHTS,
+  insight?: SeatInsight,
+): PolicyPlayDecision {
   const ranked = rankCandidates(obs, knowledge, threat, weights);
-  if (ranked.length < 2) return ranked[0].card;
+  if (ranked.length < 2) return { card: ranked[0].card, ranked };
 
   const bestTotal = ranked[0].total;
   const tied = ranked.filter((item) => Math.abs(item.total - bestTotal) < 1e-9);
-  if (tied.length < 2) return ranked[0].card;
+  if (tied.length < 2) return { card: ranked[0].card, ranked };
 
   // 只有出现同分候选时才构造牌情分析，避免在绝大多数出牌上增加开销。
   const resolvedInsight =
@@ -3134,5 +3345,5 @@ export function choosePolicyPlay(
       bestCard = item.card;
     }
   }
-  return bestCard;
+  return { card: bestCard, ranked };
 }
