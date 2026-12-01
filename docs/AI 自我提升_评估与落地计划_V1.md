@@ -46,7 +46,7 @@
 | "出牌 AI 参数硬编码，无法自动调整" | `DEFAULT_PLAY_SCORE_WEIGHTS`（`src/core/aiPolicy.ts:2938`）已定义 9 个权重，`choosePlay` 支持 `options.weights` 注入；但无调用方传值、无配置、无持久化 | 任务从"从零外置"改为"接线 + 持久化 + 补齐模式阈值" |
 | "模式阈值 40%/25% 等写死" | `src/core/aiThreat.ts:834-893` 的 `nearSlam`/`nearAllRed`/保护/争羊阈值均为字面量 | 纳入 `PlayParams`，与权重一起版本化 |
 | "亮牌采样随机数由种子+座位+副序+牌种派生" | 属实（`deriveRandom`，`src/rules/lightRuleEngine.ts:468`），但 store 传入的是**原始 deal seed** | 先修：改为单向派生盐，AI 不可由输入还原发牌 |
-| "用局内势能 `U_round_potential` 作为辅助指标" | 规范见 `docs/亮牌与打牌策略说明_重开发设计输入.md:1569`；2026-11-30 已实现纯函数与 Arena `round` 指标 | Phase 0 先实现纯函数，再作为指标 |
+| "用局内势能 `U_round_potential` 作为辅助指标" | 规范见 `_archive/亮牌与打牌策略说明_重开发设计输入.md:1569`；2026-11-30 已实现纯函数与 Arena `round` 指标 | Phase 0 先实现纯函数，再作为指标 |
 | "日志已较完整，可还原决策" | `GameEvent`（`src/models/game.ts:309`）只有 seq/type/detail；无来源、无候选、无分数、无版本。`DealRecord`（`:340`）无 `submissions` | Phase 0 必须扩展日志模型，否则亮牌与出牌都无法离线学习 |
 | "需要无头自对弈" | 测试里有两份重复的模拟循环（`src/__tests__/simulation.test.ts:30`、`playSimulation.test.ts:29`），无生产级引擎 | 抽出 `src/sim/`，测试与 Arena 共用 |
 | "standard/strong 档已预留" | `PlayAiOptions.strength`（`src/core/ai.ts:93`）已声明但从未读取 | 文档标注为"仅占位"，P3 再实现 |
