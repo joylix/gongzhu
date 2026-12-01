@@ -736,4 +736,42 @@ describe('store 端到端流程', () => {
       expect(record.newPigHeads.A + record.newPigHeads.B).toBeGreaterThan(0);
     }
   }, 15_000);
+
+  it('牌例归档可导出原始牌谱、导出推导数据并重新导入分析', () => {
+    const store = useGameStore();
+    store.startMatch(5, 777);
+    store.setAutoPilot(true);
+    vi.advanceTimersByTime(200_000);
+    expect(store.phase).toBe('scoring');
+    expect(store.dealHistory.length).toBe(1);
+
+    const rawJson = store.exportMatchArchiveJson({ includeDerived: false });
+    const raw = JSON.parse(rawJson);
+    expect(raw.derived).toBeUndefined();
+    expect(raw.raw.deals).toHaveLength(1);
+    expect(raw.raw.deals[0].tricks.length).toBeGreaterThan(0);
+
+    const fullJson = store.exportMatchArchiveJson({ includeDerived: true });
+    const full = JSON.parse(fullJson);
+    expect(full.derived.deals[0].decisions.length).toBeGreaterThan(0);
+
+    const imported = store.importMatchArchive(rawJson);
+    expect(imported.ok).toBe(true);
+    expect(store.importedArchive?.raw.deals).toHaveLength(1);
+    expect(store.importedArchive?.derived).toBeUndefined();
+
+    const regenerated = store.regenerateImportedArchive({ probabilityTemperature: 10 });
+    expect(regenerated.ok).toBe(true);
+    expect(store.importedArchive?.derived?.deals[0].decisions.length).toBeGreaterThan(0);
+
+    const samples = store.exportArchiveSamples();
+    expect(samples.length).toBe(
+      store.importedArchive!.derived!.deals[0].decisions.length,
+    );
+    expect(samples[0].features?.ownHand.length).toBeGreaterThan(0);
+
+    expect(store.importMatchArchive('{"schema":"bad"}').ok).toBe(false);
+    store.clearImportedArchive();
+    expect(store.importedArchive).toBeNull();
+  }, 20_000);
 });

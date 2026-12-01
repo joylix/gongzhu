@@ -15,6 +15,8 @@ export interface PlayScoreWeights {
   heartAValue: number;
   safetyValue: number;
   futureValue: number;
+  /** 关键张事实加分：可领同伴明羊、可直接落羊、猪可投入等。 */
+  factValue: number;
   jitterValue: number;
 }
 
@@ -27,6 +29,7 @@ export const DEFAULT_PLAY_SCORE_WEIGHTS: Readonly<PlayScoreWeights> = Object.fre
   heartAValue: 1,
   safetyValue: 1,
   futureValue: 1,
+  factValue: 1,
   jitterValue: 1,
 });
 

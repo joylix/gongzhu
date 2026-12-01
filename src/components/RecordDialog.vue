@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, ref, shallowRef, watch } from 'vue';
 import { useGameStore, type RecordTab } from '../store/game';
 import {
   ALL_POSITIONS,
@@ -21,6 +21,7 @@ import {
   type SuitIndex,
 } from '../models/card';
 import { sortHand } from '../core/rules';
+import { INTENT_LABELS, type IntentKind } from '../core/aiIntent';
 
 const props = withDefaults(
   defineProps<{
@@ -38,9 +39,49 @@ const props = withDefaults(
 const emit = defineEmits<{ (e: 'update:modelValue', value: boolean): void }>();
 
 const store = useGameStore();
-const activeTab = ref<'events' | 'replay'>('events');
+const activeTab = ref<'events' | 'replay' | 'archive'>('events');
 const selectedDeal = ref(0);
 const showAllEvents = ref(false);
+const archiveMessage = ref('');
+const archivePreview = shallowRef<ReturnType<typeof store.exportMatchArchive> | null>(null);
+const archiveInput = ref<HTMLInputElement | null>(null);
+
+const activeArchive = computed(() => store.importedArchive ?? archivePreview.value);
+const archiveIsImported = computed(() => store.importedArchive !== null);
+
+/** 归档里第一个带“关键张事实”的决策，用于展示事实与三家意图。 */
+const archiveAnalysisExample = computed(() => {
+  const decisions =
+    activeArchive.value?.derived?.deals.flatMap((deal) => deal.decisions) ?? [];
+  const analysed = decisions.filter((decision) => decision.analysis?.view);
+  return (
+    analysed.find(
+      (decision) =>
+        (decision.analysis?.view.facts?.highlights?.length ?? 0) > 0,
+    ) ??
+    analysed[analysed.length - 1] ??
+    null
+  );
+});
+
+const archiveExampleIntents = computed(() => {
+  const view = archiveAnalysisExample.value?.analysis?.view;
+  if (!view?.intents) return [];
+  return ALL_POSITIONS.filter((pos) => pos !== view.seat).flatMap((pos) =>
+    (view.intents!.seats[pos] ?? []).slice(0, 2).map((intent) => ({
+      pos,
+      intent,
+    })),
+  );
+});
+
+function intentLabel(kind: IntentKind): string {
+  return kind === 'normal' ? '常规' : INTENT_LABELS[kind];
+}
+
+function percentText(value: number): string {
+  return `${Math.round(Math.max(0, Math.min(1, value)) * 100)}%`;
+}
 
 /** 关键事件（默认隐藏逐张出牌与逐墩事件，避免长盘记录过长） */
 const visibleEvents = computed(() => {
@@ -215,6 +256,85 @@ function collectedPoints(position: (typeof ALL_POSITIONS)[number]): number {
   return currentDeal.value?.score?.breakdowns[position].final ?? 0;
 }
 
+function downloadJson(filename: string, text: string): void {
+  const blob = new Blob([text], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.click();
+  URL.revokeObjectURL(url);
+}
+
+/** 导出原始牌谱：只含实际发生的发牌/亮牌/出牌/结算，可长期保存并换模型重建。 */
+function exportRawArchive(): void {
+  const archive = store.exportMatchArchive({ includeDerived: false });
+  downloadJson(
+    `gongzhu-archive-raw-seed-${archive.raw.match.seed}.json`,
+    store.exportMatchArchiveJson({ includeDerived: false }),
+  );
+  archiveMessage.value = `已导出原始牌谱 ${archive.raw.deals.length} 副（不含推导数据）`;
+}
+
+/** 导出完整归档：原始数据 + 当前模型的推导数据。 */
+function exportDerivedArchive(): void {
+  const archive = store.exportMatchArchive({ includeDerived: true, capture: 'analysis' });
+  downloadJson(
+    `gongzhu-archive-full-seed-${archive.raw.match.seed}.json`,
+    store.exportMatchArchiveJson({ includeDerived: true, pretty: true }),
+  );
+  archiveMessage.value = `已导出完整归档 ${archive.raw.deals.length} 副（含 ${archive.derived?.deals.flatMap((deal) => deal.decisions).length ?? 0} 个决策快照）`;
+}
+
+function previewArchive(includeDerived: boolean): void {
+  archivePreview.value = store.exportMatchArchive({
+    includeDerived,
+    capture: includeDerived ? 'analysis' : 'core',
+  });
+  archiveMessage.value = includeDerived
+    ? '已生成当前对局的完整归档预览（含推导数据）'
+    : '已生成当前对局的原始牌谱预览';
+}
+
+function triggerArchiveImport(): void {
+  archiveInput.value?.click();
+}
+
+async function handleArchiveFile(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file) return;
+  const text = await file.text();
+  const result = store.importMatchArchive(text);
+  if (result.ok && result.archive) {
+    archivePreview.value = result.archive;
+    activeTab.value = 'archive';
+    archiveMessage.value = `已导入 ${file.name}：${result.archive.raw.deals.length} 副`;
+  } else {
+    archiveMessage.value = `导入失败：${result.error ?? '未知错误'}`;
+  }
+}
+
+function regenerateArchive(): void {
+  const result = store.regenerateImportedArchive({ capture: 'analysis' });
+  if (result.ok && result.archive) {
+    archivePreview.value = result.archive;
+    archiveMessage.value = `已重建推导数据（模型 ${result.archive.derived?.model.analyzer ?? 'unknown'}）`;
+  } else {
+    archiveMessage.value = `重建失败：${result.error ?? '未知错误'}`;
+  }
+}
+
+function exportSamples(): void {
+  const samples = store.exportArchiveSamples();
+  downloadJson(
+    `gongzhu-archive-samples-seed-${activeArchive.value?.raw.match.seed ?? store.match.seed}.json`,
+    JSON.stringify(samples, null, 2),
+  );
+  archiveMessage.value = `已导出 ${samples.length} 条决策样本`;
+}
+
 function exportJson(): void {
   const payload = {
     exportedAt: new Date().toISOString(),
@@ -251,7 +371,20 @@ function exportJson(): void {
         <span>事件 <strong>{{ store.events.length }}</strong> 条</span>
         <span>已记录 <strong>{{ store.dealHistory.length }}</strong> 副</span>
         <el-button size="small" @click="exportJson">导出审计 JSON</el-button>
+        <div class="archive-actions">
+          <input
+            ref="archiveInput"
+            type="file"
+            accept="application/json,.json"
+            class="archive-file-input"
+            @change="handleArchiveFile"
+          />
+          <el-button size="small" @click="exportRawArchive">导出原始牌谱</el-button>
+          <el-button size="small" @click="exportDerivedArchive">导出完整归档</el-button>
+          <el-button size="small" @click="triggerArchiveImport">导入归档</el-button>
+        </div>
       </div>
+      <p v-if="archiveMessage" class="archive-message">{{ archiveMessage }}</p>
 
       <el-tabs v-model="activeTab">
         <el-tab-pane label="事件记录" name="events">
@@ -460,6 +593,165 @@ function exportJson(): void {
             </details>
           </template>
         </el-tab-pane>
+
+        <el-tab-pane label="牌例归档" name="archive">
+          <div class="archive-intro">
+            <strong>原始数据</strong>只记录实际发生的发牌、亮牌、逐张出牌、收牌与结算；
+            <strong>推导数据</strong>包括关键张位置、缺门/必有花色、主要矛盾、推荐概率与理由，
+            可完全由原始数据重新生成。换概率/推荐模型不会改动原始牌谱。
+          </div>
+
+          <div class="archive-toolbar">
+            <el-button size="small" @click="previewArchive(false)">预览当前原始牌谱</el-button>
+            <el-button size="small" @click="previewArchive(true)">用当前模型推导当前对局</el-button>
+            <el-button size="small" :disabled="!store.importedArchive" @click="regenerateArchive">
+              重建导入归档推导数据
+            </el-button>
+            <el-button size="small" @click="exportSamples">导出决策样本 JSON</el-button>
+          </div>
+
+          <div v-if="!activeArchive" class="empty-note">
+            尚无归档预览。可以预览当前对局，或导入一个牌例归档 JSON。导入只用于离线分析，不会改变当前对局。
+          </div>
+
+          <template v-else>
+            <div class="archive-summary-grid">
+              <div class="archive-kv">
+                <span class="summary-label">来源</span>
+                <span>{{ archiveIsImported ? '导入归档' : '当前对局预览' }}</span>
+              </div>
+              <div class="archive-kv">
+                <span class="summary-label">格式</span>
+                <span>{{ activeArchive.schema }} · v{{ activeArchive.version }}</span>
+              </div>
+              <div class="archive-kv">
+                <span class="summary-label">种子</span>
+                <span>#{{ activeArchive.raw.match.seed }}</span>
+              </div>
+              <div class="archive-kv">
+                <span class="summary-label">规模</span>
+                <span>{{ activeArchive.raw.deals.length }} 副 / {{ activeArchive.raw.rounds.length }} 局</span>
+              </div>
+              <div class="archive-kv">
+                <span class="summary-label">出牌</span>
+                <span>{{ activeArchive.raw.integrity.playCount }} 张</span>
+              </div>
+              <div class="archive-kv">
+                <span class="summary-label">推导</span>
+                <span v-if="activeArchive.derived">
+                  {{ activeArchive.derived.model.analyzer }} · {{ activeArchive.derived.summary.decisionCount }} 个决策
+                </span>
+                <span v-else class="muted">仅原始数据（可重建）</span>
+              </div>
+            </div>
+
+            <div class="archive-section">
+              <div class="replay-section-title">
+                逐副核心数据
+                <span class="section-note">团队本副分 · 相对分 · 副后本局累计 · 临界距离</span>
+              </div>
+              <div class="archive-table">
+                <div class="archive-row archive-header">
+                  <span>局/副</span>
+                  <span>种子</span>
+                  <span>团队本副</span>
+                  <span>副后本局累计</span>
+                  <span>距 ±1000</span>
+                  <span>亮牌</span>
+                </div>
+                <div v-for="deal in activeArchive.raw.deals" :key="`archive-${deal.id}`" class="archive-row">
+                  <span>R{{ deal.roundNumber }} / D{{ deal.index }}</span>
+                  <span>#{{ deal.seed }}</span>
+                  <span>
+                    A {{ formatSigned(deal.summary.teamScores.A) }} / B {{ formatSigned(deal.summary.teamScores.B) }}
+                  </span>
+                  <span>
+                    A {{ deal.summary.roundScoresAfter.A.relative.toFixed(2) }} /
+                    B {{ deal.summary.roundScoresAfter.B.relative.toFixed(2) }}
+                  </span>
+                  <span>
+                    A→+{{ deal.endScores.threshold.A.toPositiveThreshold }} / B→+{{ deal.endScores.threshold.B.toPositiveThreshold }}
+                  </span>
+                  <span>{{ deal.light.summary }}</span>
+                </div>
+              </div>
+            </div>
+
+            <div v-if="activeArchive.derived" class="archive-section">
+              <div class="replay-section-title">
+                决策质量与示例
+                <span class="section-note">首选牌未被采纳的分差最大样本</span>
+              </div>
+              <p v-if="activeArchive.derived.summary.highlights.length === 0" class="empty-note">
+                所有已记录决策都与当前模型首选一致。
+              </p>
+              <div v-else class="archive-highlights">
+                <div
+                  v-for="item in activeArchive.derived.summary.highlights.slice(0, 8)"
+                  :key="item.decisionId"
+                  class="archive-highlight"
+                >
+                  <span>{{ item.summary }}</span>
+                  <span class="muted">R{{ item.roundNumber }} / D{{ item.dealIndex }} · 第 {{ item.trickNumber }} 墩</span>
+                </div>
+              </div>
+            </div>
+
+            <div v-if="archiveAnalysisExample" class="archive-section">
+              <div class="replay-section-title">
+                关键张事实与三家意图
+                <span class="section-note">
+                  示例决策：R{{ archiveAnalysisExample.roundNumber }} / D{{ archiveAnalysisExample.dealIndex }} ·
+                  第 {{ archiveAnalysisExample.trickNumber }} 墩 · {{ seatName(archiveAnalysisExample.seat) }}家
+                </span>
+              </div>
+              <div class="archive-example-summary">
+                <span>实际出牌 <strong>{{ archiveAnalysisExample.cardLabel }}</strong></span>
+                <span>
+                  当前模型首选
+                  <strong>{{ archiveAnalysisExample.analysis?.recommendation?.topLabel ?? '—' }}</strong>
+                </span>
+                <span class="muted">{{ archiveAnalysisExample.analysis?.view.headline }}</span>
+              </div>
+
+              <div
+                v-if="(archiveAnalysisExample.analysis?.view.facts?.highlights.length ?? 0) > 0"
+                class="archive-fact-list"
+              >
+                <div
+                  v-for="fact in archiveAnalysisExample.analysis?.view.facts?.highlights ?? []"
+                  :key="`archive-fact-${fact.key}`"
+                  class="archive-fact"
+                >
+                  <span class="archive-fact-key">{{ fact.key }}</span>
+                  <span>{{ fact.summary }}</span>
+                  <span class="muted">可信度 {{ percentText(fact.confidence) }}</span>
+                </div>
+              </div>
+              <p v-else class="empty-note">该决策点没有可确定的关键张行动事实。</p>
+
+              <div v-if="archiveExampleIntents.length > 0" class="archive-intent-list">
+                <div
+                  v-for="entry in archiveExampleIntents"
+                  :key="`archive-intent-${entry.pos}-${entry.intent.kind}`"
+                  class="archive-intent"
+                >
+                  <span class="archive-intent-seat">{{ seatName(entry.pos) }}</span>
+                  <span class="archive-intent-kind">{{ intentLabel(entry.intent.kind) }}</span>
+                  <span class="muted">{{ percentText(entry.intent.probability) }}</span>
+                  <span class="archive-intent-evidence">
+                    {{ entry.intent.evidence.join('；') || '无额外证据' }}
+                  </span>
+                </div>
+              </div>
+              <p v-else class="empty-note">该归档没有三家意图数据，可重建推导后再查看。</p>
+            </div>
+
+            <div v-if="store.importedArchiveMessage" class="archive-message">
+              {{ store.importedArchiveMessage }}
+            </div>
+          </template>
+        </el-tab-pane>
       </el-tabs>
     </div>
 
@@ -498,8 +790,144 @@ function exportJson(): void {
   color: #23382c;
   word-break: break-all;
 }
-.audit-strip .el-button {
+.archive-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
   margin-left: auto;
+}
+.archive-file-input {
+  display: none;
+}
+.archive-message {
+  margin: 0;
+  padding: 6px 12px;
+  border-radius: 6px;
+  background: #eef4ea;
+  color: #3d5a45;
+  font-size: 12px;
+}
+.archive-intro {
+  margin-bottom: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f6f8f3;
+  color: #56645b;
+  font-size: 12px;
+  line-height: 1.7;
+}
+.archive-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.archive-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 6px 14px;
+  padding: 10px 12px;
+  border: 1px solid #e2e9df;
+  border-radius: 8px;
+  background: #fbfcf8;
+  margin-bottom: 10px;
+}
+.archive-kv {
+  display: flex;
+  gap: 8px;
+  font-size: 12px;
+  color: #23382c;
+}
+.archive-section {
+  margin-bottom: 12px;
+}
+.archive-table {
+  border: 1px solid #e2e9df;
+  border-radius: 8px;
+  overflow: hidden;
+  font-size: 12px;
+}
+.archive-row {
+  display: grid;
+  grid-template-columns: 90px 80px 150px 170px 150px minmax(160px, 1fr);
+  gap: 8px;
+  padding: 6px 10px;
+  border-top: 1px solid #eef2ec;
+  align-items: center;
+}
+.archive-row:first-child {
+  border-top: 0;
+}
+.archive-header {
+  background: #f1f5ee;
+  color: #5d6f62;
+  font-weight: 600;
+}
+.archive-highlights {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.archive-highlight {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: #fbfcf8;
+  border: 1px solid #eef2ec;
+  font-size: 12px;
+}
+.archive-example-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  padding: 8px 10px;
+  margin-bottom: 6px;
+  border-radius: 6px;
+  background: #f6f8f3;
+  color: #3d5a45;
+  font-size: 12px;
+}
+.archive-fact-list,
+.archive-intent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.archive-fact,
+.archive-intent {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: #fbfcf8;
+  border: 1px solid #eef2ec;
+  font-size: 12px;
+  color: #23382c;
+}
+.archive-fact-key,
+.archive-intent-kind {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #e8f0e3;
+  color: #3d5a45;
+  font-size: 11px;
+}
+.archive-intent-seat {
+  font-weight: 600;
+  color: #3d5a45;
+}
+.archive-intent-evidence {
+  flex-basis: 100%;
+  color: #6b7a70;
+  font-size: 11px;
+  line-height: 1.5;
+}
+.muted {
+  color: #8a978f;
 }
 .event-list {
   display: flex;

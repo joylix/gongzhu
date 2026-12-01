@@ -24,12 +24,28 @@ import {
 import type { PlayParams } from './playParams';
 import type { CalibratorSet } from './probabilityCalibration';
 
-export { recommendPlay } from './aiExplain';
+export { analyzePlayDecision, recommendPlay } from './aiExplain';
 export type {
+  AnalyzePlayDecisionOptions,
   PlayAlternative,
+  PlayCandidateExplanation,
+  PlayDecisionAnalysis,
   PlayRecommendation,
   RecommendPlayOptions,
 } from './aiExplain';
+export { buildKeyCardFacts, keyCardFactValue } from './aiFacts';
+export type {
+  KeyCardFacts,
+  KeyFact,
+  KeyFactKind,
+  SuitMasterFact,
+} from './aiFacts';
+export { readTableIntents, intentSummary, specialIntents } from './aiIntent';
+export type {
+  IntentKind,
+  SeatIntent,
+  TableIntentRead,
+} from './aiIntent';
 
 /* ------------------------------------------------------------------ *
  * 亮牌 AI

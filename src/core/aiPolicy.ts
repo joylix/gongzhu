@@ -35,6 +35,7 @@ import {
   hasMode,
 } from './aiThreat';
 import { buildSeatInsight, insightPriorityValue, type SeatInsight } from './aiInsight';
+import { buildKeyCardFacts, keyCardFactValue } from './aiFacts';
 import {
   completedSuitTricks,
   isFirstLeadOpportunity,
@@ -3149,6 +3150,8 @@ export interface CandidateBreakdown {
   heartAValue: number;
   safetyValue: number;
   futureValue: number;
+  /** 关键张事实加分：可领同伴明羊、可直接落羊、猪可投入等。 */
+  factValue: number;
   jitterValue: number;
   /** 出这张牌后，自己赢下本墩的估计概率。 */
   winProbability: number;
@@ -3229,6 +3232,8 @@ export function scoreCandidateBreakdown(
     points,
     candidateWins,
   );
+  const facts = buildKeyCardFacts(obs, knowledge);
+  const factValue = keyCardFactValue(card, obs, facts);
   const jitterValue = jitter(obs, card) * 0.01;
 
   const ownTeamWinProbability = pWin[obs.self] + pWin[obs.partner];
@@ -3243,6 +3248,7 @@ export function scoreCandidateBreakdown(
       heartAValue * weights.heartAValue +
       safetyValue * weights.safetyValue +
       futureValue * weights.futureValue +
+      factValue * weights.factValue +
       jitterValue * weights.jitterValue,
     trickValue,
     threatValue,
@@ -3252,6 +3258,7 @@ export function scoreCandidateBreakdown(
     heartAValue,
     safetyValue,
     futureValue,
+    factValue,
     jitterValue,
     winProbability: pWin[obs.self],
     ownTeamWinProbability,

@@ -11,6 +11,8 @@ import {
 } from '../models/card';
 import { ALL_POSITIONS, seatName } from '../models/game';
 import type { PlayObservation } from './aiObservation';
+import type { KeyCardFacts } from './aiFacts';
+import type { TableIntentRead } from './aiIntent';
 import { buildPublicKnowledge, type PublicKnowledge } from './aiKnowledge';
 import { buildSeatInsight, type SeatInsight } from './aiInsight';
 import { isFirstSuitLeadOpportunity, readTeamSignals } from './aiSignals';
@@ -59,6 +61,48 @@ export interface RecommendPlayOptions {
   preferredCard?: number;
   /** 可选的评分线性组合权重；缺省使用默认权重。 */
   weights?: PlayScoreWeights;
+}
+
+/** 分析归档时把候选评分转成“推荐概率”的 softmax 温度。 */
+export const ANALYSIS_PROBABILITY_TEMPERATURE = 25;
+
+export interface PlayCandidateExplanation {
+  card: number;
+  label: string;
+  /** 1 为最高分。 */
+  rank: number;
+  score: number;
+  /** 与最高分的差值，最高分为 0。 */
+  gap: number;
+  /**
+   * 由候选评分 softmax 得到的相对推荐概率（0..1，所有合法牌合计为 1）。
+   * 它不是校准过的胜率，只用于“合理出牌的相对推荐排序”。
+   */
+  selectionProbability: number;
+  chosen: boolean;
+  reasons: string[];
+  breakdown: CandidateBreakdown;
+}
+
+export interface PlayDecisionAnalysis {
+  candidates: PlayCandidateExplanation[];
+  topCard: number;
+  topLabel: string;
+  temperature: number;
+  probabilityMethod: string;
+  principalConcern: PrincipalConcern;
+  inference: string;
+  modes: ThreatMode[];
+  insight: SeatInsight;
+}
+
+export interface AnalyzePlayDecisionOptions extends RecommendPlayOptions {
+  /** 可复用的公共知识/威胁/牌情，避免归档分析时重复计算。 */
+  knowledge?: PublicKnowledge;
+  threat?: ThreatModel;
+  insight?: SeatInsight;
+  /** 覆盖默认 softmax 温度。 */
+  temperature?: number;
 }
 
 const SUIT_SYMBOLS = ['♣', '♦', '♥', '♠'] as const;
@@ -181,6 +225,8 @@ function buildInference(
   knowledge: PublicKnowledge,
   threat: ThreatModel,
   breakdown: CandidateBreakdown,
+  facts: KeyCardFacts,
+  intents: TableIntentRead,
 ): string {
   const lateGame = obs.ownHand.length <= 5 || knowledge.tricksRemaining <= 5;
   const parts: string[] = [];
@@ -194,6 +240,10 @@ function buildInference(
   if (voids) parts.push(voids);
   parts.push(keyCardInference(knowledge));
   parts.push(suitInference(breakdown.card, knowledge, lateGame));
+  if (facts.highlights.length > 0) {
+    parts.push(`关键张事实：${facts.highlights.map((fact) => fact.summary).join('；')}`);
+  }
+  parts.push(`意图：${intents.headline}`);
 
   if (lateGame) {
     if (hasMode(threat, 'high-value-endgame')) {
@@ -214,6 +264,7 @@ function cardSpecificReasons(
   threat: ThreatModel,
   breakdown: CandidateBreakdown,
   lateGame: boolean,
+  facts: KeyCardFacts,
 ): string[] {
   const reasons: string[] = [];
   const card = breakdown.card;
@@ -287,6 +338,14 @@ function cardSpecificReasons(
           '首次领出 ♣10：向搭档表示希望其接走变压器，避免自己收下后被负分放大。',
         );
       }
+    }
+
+    // 关键张事实：最大张、明羊、落羊、猪投入等。
+    const actionableFact = facts.highlights.find(
+      (fact) => fact.active && fact.cards[0] === card,
+    );
+    if (actionableFact) {
+      reasons.push(`关键张事实：${actionableFact.summary}`);
     }
 
     const ordinaryTarget =
@@ -398,6 +457,128 @@ function cardSpecificReasons(
   return reasons;
 }
 
+/**
+ * 汇总一张候选牌的推荐理由。
+ *
+ * 顺序固定为“主要矛盾 → 残局路线 → 牌张自身 → 威胁模式”，
+ * 与 `recommendPlay` 的历史输出保持一致。
+ */
+function assembleCandidateReasons(
+  obs: PlayObservation,
+  knowledge: PublicKnowledge,
+  threat: ThreatModel,
+  breakdown: CandidateBreakdown,
+  lateGame: boolean,
+  concern: PrincipalConcern,
+  endgame: ReturnType<typeof readEndgame>,
+  facts: KeyCardFacts,
+): string[] {
+  // 主要矛盾放在推荐理由最前面，避免多个并行加分项互相抵消后说不清主线。
+  // 残局再补一条唯一行动路线，说明这一手是“脱手”还是“牺牲”。
+  const reasons = [PRINCIPAL_CONCERN_REASONS[concern]];
+  if (endgame.lateGame && endgame.intent !== 'normal') {
+    reasons.push(ENDGAME_INTENT_REASONS[endgame.intent]);
+  }
+  reasons.push(...cardSpecificReasons(obs, knowledge, threat, breakdown, lateGame, facts));
+
+  // 当前威胁模式只取优先级最高的两条，避免说明过长。
+  for (const mode of threat.modes.slice(0, 2)) {
+    const reason = MODE_REASONS[mode];
+    if (reason) reasons.push(reason);
+  }
+
+  return [...new Set(reasons)].slice(0, 5);
+}
+
+/** 把候选评分转换为相对推荐概率；仅用于归档/复盘展示，不是校准胜率。 */
+function scoreSoftmax(scores: readonly number[], temperature: number): number[] {
+  if (scores.length === 0) return [];
+  const safeTemperature = Math.max(1e-6, temperature);
+  const max = Math.max(...scores);
+  const weights = scores.map((score) => Math.exp((score - max) / safeTemperature));
+  const sum = weights.reduce((total, value) => total + value, 0);
+  if (!Number.isFinite(sum) || sum <= 0) {
+    return scores.map(() => 1 / scores.length);
+  }
+  return weights.map((value) => value / sum);
+}
+
+/**
+ * 分析一个出牌决策点的全部合法候选：评审分、相对推荐概率、逐张理由和牌情。
+ *
+ * `recommendPlay` 只需要首选牌；归档、复盘和训练数据集需要全部候选，因此单独
+ * 提供该函数。所有概率仍只来自公开观察，不读取隐藏手牌。
+ */
+export function analyzePlayDecision(
+  obs: PlayObservation,
+  options: AnalyzePlayDecisionOptions = {},
+): PlayDecisionAnalysis {
+  if (obs.legalCards.length === 0) throw new Error('没有合法出牌');
+
+  const knowledge = options.knowledge ?? buildPublicKnowledge(obs);
+  const threat = options.threat ?? estimateThreats(obs, knowledge);
+  const insight = options.insight ?? buildSeatInsight(obs, knowledge, threat);
+  const ranked = rankCandidates(obs, knowledge, threat, options.weights);
+  const preferred =
+    options.preferredCard !== undefined && obs.legalCards.includes(options.preferredCard)
+      ? ranked.find((item) => item.card === options.preferredCard) ?? ranked[0]
+      : ranked[0];
+  const lateGame = obs.ownHand.length <= 5 || knowledge.tricksRemaining <= 5;
+  const concern = principalConcern(threat);
+  const endgame = readEndgame(obs, knowledge, threat);
+  const temperature = options.temperature ?? ANALYSIS_PROBABILITY_TEMPERATURE;
+  const probabilities = scoreSoftmax(
+    ranked.map((item) => item.total),
+    temperature,
+  );
+
+  const candidates: PlayCandidateExplanation[] = ranked.map((breakdown, index) => ({
+    card: breakdown.card,
+    label: cardLabel(breakdown.card),
+    rank: index + 1,
+    score: breakdown.total,
+    gap: Math.max(0, ranked[0].total - breakdown.total),
+    selectionProbability: probabilities[index] ?? 0,
+    chosen: breakdown.card === preferred.card,
+    reasons: assembleCandidateReasons(
+      obs,
+      knowledge,
+      threat,
+      breakdown,
+      lateGame,
+      concern,
+      endgame,
+      insight.facts,
+    ),
+    breakdown,
+  }));
+
+  const inference = buildInference(
+    obs,
+    knowledge,
+    threat,
+    preferred,
+    insight.facts,
+    insight.intents,
+  );
+  const topConcern = insight.contradictions.find((item) => item.active);
+  const inferenceWithConcern = topConcern
+    ? `${inference}；主要矛盾：${topConcern.title}；最坏后果：${topConcern.worstCase}`
+    : inference;
+
+  return {
+    candidates,
+    topCard: ranked[0].card,
+    topLabel: cardLabel(ranked[0].card),
+    temperature,
+    probabilityMethod: `softmax(score/${temperature})`,
+    principalConcern: concern,
+    inference: inferenceWithConcern,
+    modes: [...threat.modes],
+    insight,
+  };
+}
+
 /** 由概率评分与公开推断生成中文推荐说明。 */
 export function recommendPlay(
   obs: PlayObservation,
@@ -416,24 +597,25 @@ export function recommendPlay(
   const lateGame = obs.ownHand.length <= 5 || knowledge.tricksRemaining <= 5;
   const concern = principalConcern(threat);
   const endgame = readEndgame(obs, knowledge, threat);
-
-  // 主要矛盾放在推荐理由最前面，避免多个并行加分项互相抵消后说不清主线。
-  // 残局再补一条唯一行动路线，说明这一手是“脱手”还是“牺牲”。
-  const reasons = [PRINCIPAL_CONCERN_REASONS[concern]];
-  if (endgame.lateGame && endgame.intent !== 'normal') {
-    reasons.push(ENDGAME_INTENT_REASONS[endgame.intent]);
-  }
-  reasons.push(...cardSpecificReasons(obs, knowledge, threat, preferred, lateGame));
-
-  // 当前威胁模式只取优先级最高的两条，避免说明过长。
-  for (const mode of threat.modes.slice(0, 2)) {
-    const reason = MODE_REASONS[mode];
-    if (reason) reasons.push(reason);
-  }
-
-  const uniqueReasons = [...new Set(reasons)].slice(0, 5);
+  const reasons = assembleCandidateReasons(
+    obs,
+    knowledge,
+    threat,
+    preferred,
+    lateGame,
+    concern,
+    endgame,
+    insight.facts,
+  );
   const title = `推荐出 ${cardLabel(preferred.card)}`;
-  const inference = buildInference(obs, knowledge, threat, preferred);
+  const inference = buildInference(
+    obs,
+    knowledge,
+    threat,
+    preferred,
+    insight.facts,
+    insight.intents,
+  );
   const topConcern = insight.contradictions.find((item) => item.active);
   const inferenceWithConcern = topConcern
     ? `${inference}；主要矛盾：${topConcern.title}；最坏后果：${topConcern.worstCase}`
@@ -442,7 +624,7 @@ export function recommendPlay(
   return {
     card: preferred.card,
     title,
-    reasons: uniqueReasons,
+    reasons,
     inference: inferenceWithConcern,
     breakdown: preferred,
     alternatives: ranked

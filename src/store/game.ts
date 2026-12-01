@@ -70,6 +70,19 @@ import {
 } from '../rules/lightRuleRegistry';
 import type { LightRuleConfig } from '../rules/lightRuleConfig';
 import { PLAY_POLICY_VERSION } from '../core/playParams';
+import {
+  buildDecisionDataset,
+  buildMatchArchive,
+  exportMatchArchiveJson as serializeMatchArchive,
+  parseMatchArchive,
+  regenerateDerived,
+  type DeriveMatchArchiveOptions,
+} from '../core/matchArchive';
+import type {
+  ArchiveCaptureLevel,
+  ArchiveDecisionSample,
+  MatchArchive,
+} from '../models/archive';
 import { cancelCountdownSpeech, isFinalCountdown, speakCountdown } from '../core/countdown';
 import {
   adviseLights,
@@ -147,7 +160,7 @@ function newRoundState(number: number, isExtra: boolean): RoundState {
   };
 }
 
-export type RecordTab = 'events' | 'replay';
+export type RecordTab = 'events' | 'replay' | 'archive';
 
 /** 南家悔牌快照：只保存可序列化的牌局/本局状态，不包含其他玩家隐藏手牌之外的新信息。 */
 interface HumanUndoSnapshot {
@@ -197,6 +210,9 @@ export const useGameStore = defineStore('gongzhu', () => {
   const auditInfo = ref<AuditInfo | null>(null);
   const events = ref<GameEvent[]>([]);
   const dealHistory = ref<DealRecord[]>([]);
+  /** 导入的牌例归档：只做离线分析，不改变当前对局状态。 */
+  const importedArchive = shallowRef<MatchArchive | null>(null);
+  const importedArchiveMessage = ref('');
   /**
    * 牌情分析：每个座位只基于自己的手牌 + 公开信息计算，互不读取隐藏手牌。
    * `seatInsights` 保存当前最新一份，`insightSnapshots` 保存每墩结束时的历史，
@@ -2336,6 +2352,117 @@ export const useGameStore = defineStore('gongzhu', () => {
     }
   }
 
+  /* ------------------------------------------------------------------ *
+   * 牌例归档：原始牌谱导出 / 导入 / 重新推导
+   * ------------------------------------------------------------------ */
+
+  interface ArchiveExportOptions {
+    includeDerived?: boolean;
+    includeEvents?: boolean;
+    capture?: ArchiveCaptureLevel;
+    lastCardsThreshold?: number;
+    probabilityTemperature?: number;
+    pretty?: boolean;
+  }
+
+  /** 由当前对局生成牌例归档；raw 始终来自实际发生的发牌、亮牌、出牌与结算。 */
+  function exportMatchArchive(options: ArchiveExportOptions = {}): MatchArchive {
+    const currentRound =
+      round.dealsPlayed > 0 || round.result !== null
+        ? {
+            number: round.number,
+            isExtra: round.isExtra,
+            smallScores: { ...round.smallScores },
+            newPigHeads: { ...round.newPigHeads },
+            dealsPlayed: round.dealsPlayed,
+            lastPigCollector: round.lastPigCollector,
+            result: round.result,
+          }
+        : null;
+    return buildMatchArchive({
+      deals: dealHistory.value,
+      format: match.format,
+      seed: match.seed,
+      config: { ...config },
+      rounds: match.rounds.map((item) => ({
+        ...item,
+        smallScores: { ...item.smallScores },
+        newPigHeads: { ...item.newPigHeads },
+        totalPigHeadsAfter: { ...item.totalPigHeadsAfter },
+      })),
+      currentRound,
+      match: {
+        totalPigHeads: { ...match.totalPigHeads },
+        winner: match.winner,
+        reason: match.reason,
+        finished: match.finished,
+      },
+      events: options.includeEvents ? [...events.value] : undefined,
+      includeDerived: options.includeDerived ?? true,
+      includeEvents: options.includeEvents ?? false,
+      capture: options.capture ?? 'analysis',
+      lastCardsThreshold: options.lastCardsThreshold,
+      probabilityTemperature: options.probabilityTemperature,
+    });
+  }
+
+  /** 导出归档 JSON；默认包含 derived，便于直接复盘。 */
+  function exportMatchArchiveJson(options: ArchiveExportOptions = {}): string {
+    const archive = exportMatchArchive(options);
+    return serializeMatchArchive(archive, {
+      includeDerived: options.includeDerived ?? true,
+      pretty: options.pretty ?? true,
+    });
+  }
+
+  /** 导入归档（新格式或旧审计导出）并做基本校验；只做离线分析用途。 */
+  function importMatchArchive(source: string | unknown): {
+    ok: boolean;
+    error?: string;
+    archive?: MatchArchive;
+  } {
+    try {
+      const archive = parseMatchArchive(source);
+      importedArchive.value = archive;
+      importedArchiveMessage.value = `已导入 ${archive.raw.deals.length} 副 / ${archive.raw.rounds.length} 局${
+        archive.derived ? '（含推导数据）' : '（仅原始数据）'
+      }`;
+      return { ok: true, archive };
+    } catch (error) {
+      const messageText = error instanceof Error ? error.message : String(error);
+      importedArchiveMessage.value = `导入失败：${messageText}`;
+      return { ok: false, error: messageText };
+    }
+  }
+
+  /** 用新的推导模型重建导入归档，不改动 raw。 */
+  function regenerateImportedArchive(
+    options: DeriveMatchArchiveOptions = {},
+  ): { ok: boolean; error?: string; archive?: MatchArchive } {
+    if (!importedArchive.value) {
+      return { ok: false, error: '尚未导入牌例归档' };
+    }
+    try {
+      const archive = regenerateDerived(importedArchive.value, options);
+      importedArchive.value = archive;
+      importedArchiveMessage.value = `已用模型 ${archive.derived?.model.analyzer ?? 'unknown'} 重建 ${archive.raw.deals.length} 副推导数据`;
+      return { ok: true, archive };
+    } catch (error) {
+      const messageText = error instanceof Error ? error.message : String(error);
+      return { ok: false, error: messageText };
+    }
+  }
+
+  /** 从归档展开训练/分析样本；没有 derived 时只导出 raw 一层为 null 特征。 */
+  function exportArchiveSamples(source?: MatchArchive): ArchiveDecisionSample[] {
+    return buildDecisionDataset(source ?? importedArchive.value ?? exportMatchArchive());
+  }
+
+  function clearImportedArchive(): void {
+    importedArchive.value = null;
+    importedArchiveMessage.value = '';
+  }
+
   return {
     // state
     phase,
@@ -2355,6 +2482,8 @@ export const useGameStore = defineStore('gongzhu', () => {
     auditInfo,
     events,
     dealHistory,
+    importedArchive,
+    importedArchiveMessage,
     remainingRevealed,
     earlyConclusion,
     fastPlay,
@@ -2438,6 +2567,12 @@ export const useGameStore = defineStore('gongzhu', () => {
     applyLightRule,
     restoreDefaultLightRule,
     exportLightRuleJson,
+    exportMatchArchive,
+    exportMatchArchiveJson,
+    importMatchArchive,
+    regenerateImportedArchive,
+    exportArchiveSamples,
+    clearImportedArchive,
 
     // helpers
     isAiSeat,

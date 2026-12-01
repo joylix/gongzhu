@@ -24,6 +24,8 @@ import {
   type PrincipalConcern,
   type ThreatModel,
 } from './aiThreat';
+import { buildKeyCardFacts, type KeyCardFacts } from './aiFacts';
+import { readTableIntents, type TableIntentRead } from './aiIntent';
 
 /**
  * 牌情分析：只使用“该座位可见的公开信息”构造。
@@ -107,6 +109,10 @@ export interface SeatInsight {
   contradictions: Contradiction[];
   /** 复用现有 AI 的唯一主线判断。 */
   principalConcern: PrincipalConcern;
+  /** 当前可确定的“关键张事实”：最大张、可领同伴明羊、可直接落羊、猪可投入等。 */
+  facts: KeyCardFacts;
+  /** 其他三家的当前出牌意图（公开信息启发式推断）。 */
+  intents: TableIntentRead;
   /** 一句话摘要。 */
   headline: string;
   /** 公开信息推断摘要。 */
@@ -585,6 +591,8 @@ function buildInference(
   knowledge: PublicKnowledge,
   keyCards: InsightCardLocation[],
   groups: InsightCardGroup[],
+  facts: KeyCardFacts,
+  intents: TableIntentRead,
 ): string {
   const voidParts: string[] = [];
   for (const pos of ALL_POSITIONS) {
@@ -601,6 +609,10 @@ function buildInference(
   if (voidParts.length > 0) parts.push(voidParts.join('、'));
   parts.push(keyCards.map((item) => item.summary).join('；'));
   if (groups.length > 0) parts.push(groups.map((group) => group.summary).join('；'));
+  if (facts.highlights.length > 0) {
+    parts.push(`关键张事实：${facts.highlights.map((fact) => fact.summary).join('；')}`);
+  }
+  parts.push(`意图：${intents.headline}`);
   return parts.join('；');
 }
 
@@ -619,6 +631,8 @@ export function buildSeatInsight(
   const groups = includeGroups
     ? KEY_GROUPS.map((group) => buildCardGroup(group, knowledge))
     : [];
+  const facts = buildKeyCardFacts(obs, knowledge);
+  const intents = readTableIntents(obs, knowledge, threat);
   const contradictions = buildContradictions({ obs, knowledge, threat });
   const top = contradictions.find((item) => item.active) ?? contradictions[0];
   const headline = top
@@ -633,8 +647,10 @@ export function buildSeatInsight(
     groups,
     contradictions,
     principalConcern: principalConcern(threat),
+    facts,
+    intents,
     headline,
-    inference: buildInference(knowledge, keyCards, groups),
+    inference: buildInference(knowledge, keyCards, groups, facts, intents),
     tricksPlayed: knowledge.tricksPlayed,
     tricksRemaining: knowledge.tricksRemaining,
   };

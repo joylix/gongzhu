@@ -1,5 +1,5 @@
 import { PIG, SHEEP, TRANSFORMER, getCard, getRank, getSuit } from '../models/card';
-import type { CardPlay } from '../models/game';
+import { getPartner, type CardPlay, type Position } from '../models/game';
 import type { PlayObservation } from './aiObservation';
 
 /**
@@ -97,57 +97,108 @@ export function completedSuitTricks(obs: PlayObservation, suit: number): number 
   ).length;
 }
 
-/** ♦A 是否已经公开确定归属（自己手牌、已收牌、当前墩或历史墩）。 */
-function diamondAceKnownElsewhere(obs: PlayObservation): boolean {
+/**
+ * 单个座位的公开信号。
+ *
+ * 与 `TeamSignalRead` 的区别：这里不再预设“自己/同伴”，任何座位都可以读。
+ * 这样意图推断层就能用同一套约定信号观察三家，而不必复制一份逻辑。
+ */
+export interface SeatSignalRead {
+  seat: Position;
+  isSelf: boolean;
+  isPartner: boolean;
+  /** 第一次领出的是非猪黑桃：软推断其没有猪。 */
+  noPigSpadeSignal: boolean;
+  /** 第一次领出的是非 A 方块：软推断其仍持有 ♦A。 */
+  diamondAceSignal: boolean;
+  /** 该座位领方块、且其搭档是亮羊者：按约定表示仍持 ♦A，可领羊。 */
+  litSheepDiamondSignal: boolean;
+  /** 第一次领出 ♣A/♣K：表示没有困难，可以接变压器。 */
+  clubControlSignal: boolean;
+  /** 第一次领出 ♣10：表示希望搭档接走变压器。 */
+  transformerGiveawaySignal: boolean;
+}
+
+/** ♦A 是否已经公开确定不在该座位手中（自己手牌/已收/已出）。 */
+function diamondAceKnownNotHeldBy(
+  obs: PlayObservation,
+  seat: Position,
+): boolean {
   const diamondAce = getCard(1, 12);
-  if (obs.ownHand.includes(diamondAce)) return true;
-  if (Object.values(obs.collected).some((cards) => cards.includes(diamondAce))) return true;
+  if (
+    Object.values(obs.collected).some((cards) => cards.includes(diamondAce))
+  ) {
+    return true;
+  }
   if (obs.currentTrick.plays.some((play) => play.card === diamondAce)) return true;
-  return obs.trickHistory.some((trick) =>
+  if (obs.trickHistory.some((trick) =>
     trick.plays.some((play) => play.card === diamondAce),
-  );
+  )) {
+    return true;
+  }
+  // 观察者自己持有 ♦A 时，其他座位当然不可能再持有。
+  if (seat !== obs.self && obs.ownHand.includes(diamondAce)) return true;
+  return false;
+}
+
+/** 读取某个座位的公开信号；只使用已出牌、已亮牌和观察者自己的手牌。 */
+export function readSeatSignals(
+  obs: PlayObservation,
+  seat: Position,
+): SeatSignalRead {
+  const first = firstLeadPlay(obs, seat);
+  const firstClub = firstSuitLeadPlay(obs, seat, 0);
+  const noPigSpadeSignal =
+    first !== null && getSuit(first.card) === 3 && first.card !== PIG;
+  const diamondAceSignal =
+    first !== null &&
+    getSuit(first.card) === 1 &&
+    getRank(first.card) !== 12 &&
+    !diamondAceKnownNotHeldBy(obs, seat);
+  const litSheepDiamondSignal =
+    diamondAceSignal && obs.litBy[SHEEP] === getPartner(seat);
+  const clubControlSignal =
+    firstClub !== null &&
+    (getRank(firstClub.card) === 12 || getRank(firstClub.card) === 11);
+  const transformerGiveawaySignal =
+    firstClub !== null && firstClub.card === TRANSFORMER;
+
+  return {
+    seat,
+    isSelf: seat === obs.self,
+    isPartner: seat === obs.partner,
+    noPigSpadeSignal,
+    diamondAceSignal,
+    litSheepDiamondSignal,
+    clubControlSignal,
+    transformerGiveawaySignal,
+  };
+}
+
+/** 读取四家的公开信号。 */
+export function readTableSignals(
+  obs: PlayObservation,
+): Record<Position, SeatSignalRead> {
+  return {
+    S: readSeatSignals(obs, 'S'),
+    E: readSeatSignals(obs, 'E'),
+    N: readSeatSignals(obs, 'N'),
+    W: readSeatSignals(obs, 'W'),
+  };
 }
 
 export function readTeamSignals(obs: PlayObservation): TeamSignalRead {
-  const partnerFirst = firstLeadPlay(obs, obs.partner);
-  const selfFirst = firstLeadPlay(obs, obs.self);
-  const partnerFirstClub = firstSuitLeadPlay(obs, obs.partner, 0);
-  const selfFirstClub = firstSuitLeadPlay(obs, obs.self, 0);
-
-  const partnerNoPigSpadeSignal =
-    partnerFirst !== null &&
-    getSuit(partnerFirst.card) === 3 &&
-    partnerFirst.card !== PIG;
-  const partnerDiamondAceSignal =
-    partnerFirst !== null &&
-    getSuit(partnerFirst.card) === 1 &&
-    getRank(partnerFirst.card) !== 12 &&
-    !diamondAceKnownElsewhere(obs);
-  // 约定方向：亮羊者是自己，同伴第一次领小方块表示仍持 ♦A。
-  // 此时自己应在第二轮方块主动出 ♦J，把羊交给同伴的 ♦A。
-  const partnerLitSheepDiamondSignal =
-    partnerDiamondAceSignal && obs.litBy[SHEEP] === obs.self;
-  const selfNoPigSpadeSignal =
-    selfFirst !== null && getSuit(selfFirst.card) === 3 && selfFirst.card !== PIG;
-  const partnerClubControlSignal =
-    partnerFirstClub !== null &&
-    (getRank(partnerFirstClub.card) === 12 || getRank(partnerFirstClub.card) === 11);
-  const selfClubControlSignal =
-    selfFirstClub !== null &&
-    (getRank(selfFirstClub.card) === 12 || getRank(selfFirstClub.card) === 11);
-  const partnerTransformerGiveawaySignal =
-    partnerFirstClub !== null && partnerFirstClub.card === TRANSFORMER;
-  const selfTransformerGiveawaySignal =
-    selfFirstClub !== null && selfFirstClub.card === TRANSFORMER;
+  const partner = readSeatSignals(obs, obs.partner);
+  const self = readSeatSignals(obs, obs.self);
 
   return {
-    partnerNoPigSpadeSignal,
-    partnerDiamondAceSignal,
-    partnerLitSheepDiamondSignal,
-    selfNoPigSpadeSignal,
-    partnerClubControlSignal,
-    selfClubControlSignal,
-    partnerTransformerGiveawaySignal,
-    selfTransformerGiveawaySignal,
+    partnerNoPigSpadeSignal: partner.noPigSpadeSignal,
+    partnerDiamondAceSignal: partner.diamondAceSignal,
+    partnerLitSheepDiamondSignal: partner.litSheepDiamondSignal,
+    selfNoPigSpadeSignal: self.noPigSpadeSignal,
+    partnerClubControlSignal: partner.clubControlSignal,
+    selfClubControlSignal: self.clubControlSignal,
+    partnerTransformerGiveawaySignal: partner.transformerGiveawaySignal,
+    selfTransformerGiveawaySignal: self.transformerGiveawaySignal,
   };
 }
