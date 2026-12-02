@@ -265,6 +265,21 @@ function forcedDiscardLeadValue(
 
   const suit = getSuit(card);
   const inference = inferSuitCounts(knowledge);
+  let diamondVoidPenalty = 0;
+  if (suit === 1) {
+    let opponentVoidCount = 0;
+    for (const pos of ALL_POSITIONS) {
+      if (pos === obs.self || pos === obs.partner) continue;
+      if (knowledge.voids[pos][1]) opponentVoidCount += 1;
+      else if (inference.voidProbability[pos][1] >= 0.5) opponentVoidCount += 1;
+    }
+    if (opponentVoidCount >= 1) {
+      const oppWin = clamp(1 - (pWin[obs.self] + pWin[obs.partner]), 0, 1);
+      if (!breakingAllRed && !hasMode(threat, 'break-opp-slam')) {
+        diamondVoidPenalty = opponentVoidCount * 28 * (0.5 + oppWin);
+      }
+    }
+  }
   const ownWin = clamp(pWin[obs.self] + pWin[obs.partner], 0, 1);
   // 敌方更可能收墩时，被逼垫出的负分会归敌方，反而对我方有利。
   if (ownWin < 0.45) return 0;
@@ -290,7 +305,10 @@ function forcedDiscardLeadValue(
 
   const collector = pWin[obs.self] >= pWin[obs.partner] ? obs.self : obs.partner;
   const transformerFactor = collectorTransformerFactor(collector, knowledge, threat);
-  return -dump * ownWin * transformerFactor * forcedDiscardConcernMultiplier(threat);
+  return -(dump + diamondVoidPenalty) *
+    ownWin *
+    transformerFactor *
+    forcedDiscardConcernMultiplier(threat);
 }
 
 /**
@@ -1902,7 +1920,7 @@ function clubControlSignalLeadValue(
   if (!isFirstSuitLeadOpportunity(obs, 0)) return 0;
   if (getSuit(card) !== 0) return 0;
   const rank = getRank(card);
-  if (rank !== 12 && rank !== 11) return 0;
+  if (rank < 10 || rank > 12) return 0;
   if (!knowledge.keyCards.transformer.remaining) return 0;
   if (knowledge.ownHand.includes(TRANSFORMER)) return 0;
   // 亮变已有明确归属，按亮变规则处理，避免把“逼变/保护同伴亮变”混进本信号。
@@ -1973,7 +1991,7 @@ function partnerClubControlFollowValue(
   const lead = obs.currentTrick.plays[0];
   if (!lead || lead.position !== obs.partner || getSuit(lead.card) !== 0) return 0;
   const leadRank = getRank(lead.card);
-  if (leadRank !== 12 && leadRank !== 11) return 0;
+  if (leadRank < 10 || leadRank > 12) return 0;
 
   const selfDifficulty = transformerDifficulty(threat, obs.self);
   const partnerDifficulty = transformerDifficulty(threat, obs.partner);
@@ -2274,7 +2292,7 @@ function partnerLitSheepDiamondSignalLeadValue(
   );
   if (hasDiamondAce) {
     // 第一圈不领 ♦A；领小方块才是“我仍有 ♦A”的可信信号。
-    return getRank(card) === 12 ? 0 : 12;
+    return getRank(card) === 12 ? 0 : 20;
   }
   return -20;
 }
@@ -2306,6 +2324,9 @@ function sellingShortSuitLeadValue(
   const suit = getSuit(card);
   if (sellSuits.has(suit)) return 0;
   const length = knowledge.ownHand.filter((held) => getSuit(held) === suit).length;
+  if (knowledge.ownHand.includes(PIG) && suit === 2 && length <= 2) {
+    return 14;
+  }
   if (length > 2) return 0;
   return length === 1 ? 8 : 6;
 }
@@ -2332,6 +2353,96 @@ function leadShapeValue(
   if (hasEntry && length >= 4 && rank >= 4 && rank <= 8) return 2;
   if (!hasEntry && length <= 2) return 2;
   return 0;
+}
+
+/**
+ * P53：不收满贯时，连续大牌优先从最大牌开始卸载。
+ *
+ * 持连续大牌却先出小牌会暴露控制结构，也容易把低牌留到明番或关键牌墩。
+ * 已进入己方或搭档收满贯路线时不套用；明番被送给敌方的迫险情况也让位。
+ */
+function consecutiveTopLeadValue(
+  card: number,
+  obs: PlayObservation,
+  knowledge: PublicKnowledge,
+  threat: ThreatModel,
+): number {
+  if (obs.currentTrick.plays.length !== 0) return 0;
+  if (hasMode(threat, 'own-slam') || hasMode(threat, 'partner-slam')) return 0;
+  if (!knowledge.keyCards.transformer.remaining) return 0;
+  if (!knowledge.litCards.includes(TRANSFORMER)) return 0;
+  const litByTransformer = knowledge.litBy[TRANSFORMER];
+  if (litByTransformer && teamOf(litByTransformer) === obs.opponentTeam) {
+    // 敌方明番仍在场。
+  } else {
+    return 0;
+  }
+
+  const suit = getSuit(card);
+  const ranks = knowledge.ownHand
+    .filter((held) => getSuit(held) === suit)
+    .map(getRank)
+    .sort((a, b) => b - a);
+  if (ranks.length < 2) return 0;
+
+  let hasLowerSequence = false;
+  for (let index = 0; index < ranks.length - 1; index++) {
+    if (ranks[index] - ranks[index + 1] === 1) {
+      hasLowerSequence = true;
+      break;
+    }
+  }
+  if (!hasLowerSequence) return 0;
+
+  const rank = getRank(card);
+  if (rank === ranks[0]) return 16;
+  if (rank < ranks[0]) return -14;
+  return 0;
+}
+
+/**
+ * P54：持 SAxxx/SKxxx 时，除保护搭档、抓羊或四家确定接猪外，不主动下猪圈吃猪。
+ */
+function pigCircleProtectionLeadValue(
+  card: number,
+  obs: PlayObservation,
+  knowledge: PublicKnowledge,
+  threat: ThreatModel,
+): number {
+  if (obs.currentTrick.plays.length !== 0) return 0;
+  if (getSuit(card) !== 3 || getRank(card) < 11 || card === PIG) return 0;
+  if (!knowledge.keyCards.pig.remaining) return 0;
+  if (obs.collected[obs.self].includes(PIG) || Object.values(obs.collected).some((cards) => cards.includes(PIG))) return 0;
+
+  const spades = knowledge.ownHand.filter((held) => getSuit(held) === 3);
+  if (spades.length < 4) return 0;
+
+  const partnerNeed =
+    partnerPigCoverRisk(obs, knowledge, threat) >= 0.3 ||
+    threat.seat[obs.partner].pSheep >= 0.5 ||
+    obs.litBy[SHEEP] === obs.partner;
+  if (partnerNeed) return 10;
+  if (hasMode(threat, 'own-slam') || hasMode(threat, 'partner-slam')) return 0;
+  return -18;
+}
+
+/**
+ * P55：落猪后敌方明羊仍在场，优先保留大牌、垫方片小牌。
+ */
+function postPigLitSheepDiamondValue(
+  card: number,
+  obs: PlayObservation,
+  knowledge: PublicKnowledge,
+): number {
+  if (!knowledge.keyCards.sheep.remaining) return 0;
+  if (knowledge.litBy[SHEEP] === undefined || knowledge.litBy[SHEEP] === obs.self) return 0;
+  if (!Object.values(obs.collected).some((cards) => cards.includes(PIG))) return 0;
+  if (isOwnTeam(knowledge.litBy[SHEEP], obs)) return 0;
+  if (getSuit(card) !== 1) return 0;
+  const rank = getRank(card);
+  if (rank <= 3) return 18;
+  if (rank >= 10) return -12;
+  return 4;
 }
 
 /**
@@ -2621,6 +2732,9 @@ function leadSafety(
   const pigPenLead = litPigPenLeadValue(card, obs, knowledge, threat);
   value += pigPenLead;
   value += litTransformerHighClubLeadValue(card, obs, knowledge, threat);
+  value += consecutiveTopLeadValue(card, obs, knowledge, threat);
+  value += pigCircleProtectionLeadValue(card, obs, knowledge, threat);
+  value += postPigLitSheepDiamondValue(card, obs, knowledge);
   value += forcedDiscardLeadValue(card, obs, knowledge, threat, pWin);
 
   if (getSuit(card) === 2) {
@@ -2715,6 +2829,7 @@ function followSafety(
   value += partnerClubControlFollowValue(card, obs, knowledge, threat, pWin, signals);
   value += partnerTransformerGiveawayFollowValue(card, obs, knowledge, threat, pWin, signals);
   value += forcedDiscardFollowValue(card, obs, knowledge, threat, pWin);
+  value += postPigLitSheepDiamondValue(card, obs, knowledge);
 
   const breakAllRed = hasMode(threat, 'break-opp-allred') || hasMode(threat, 'break-opp-slam');
   const partnerAllRedPotential = allRedPressure(threat, obs.partner);

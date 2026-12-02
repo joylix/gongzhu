@@ -33,6 +33,12 @@ export interface TeamSignalRead {
   partnerTransformerGiveawaySignal: boolean;
   /** 自己第一次领出 ♣10：向同伴表示希望其接走变压器。 */
   selfTransformerGiveawaySignal: boolean;
+  /** 同伴的梅花上手后改打其他花色：软推断梅花可能还有小牌或梅花已成单张。 */
+  partnerClubOtherShapeSignal: boolean;
+  /** 同伴连续主动领出两张梅花：软推断梅花已尽，并希望搭档再打小梅花。 */
+  partnerClubExhaustionSignal: boolean;
+  /** 自己主动领方块且持羊圈防守结构：至少 4 张方块且含 ♦Q/K/A。 */
+  selfDiamondSheepCircleSignal: boolean;
 }
 
 function firstLeadPlay(obs: PlayObservation, position: CardPlay['position']): CardPlay | null {
@@ -117,6 +123,12 @@ export interface SeatSignalRead {
   clubControlSignal: boolean;
   /** 第一次领出 ♣10：表示希望搭档接走变压器。 */
   transformerGiveawaySignal: boolean;
+  /** 首次领梅花后改出其他花色：梅花可能还有小牌或已成单张。 */
+  clubOtherShapeSignal: boolean;
+  /** 连续主动领出两张梅花：梅花已尽的软线索。 */
+  clubExhaustionSignal: boolean;
+  /** 首次主动领方块时，观察者持至少 4 张方块且含 ♦Q/K/A。 */
+  diamondSheepCircleSignal: boolean;
 }
 
 /** ♦A 是否已经公开确定不在该座位手中（自己手牌/已收/已出）。 */
@@ -159,9 +171,42 @@ export function readSeatSignals(
     diamondAceSignal && obs.litBy[SHEEP] === getPartner(seat);
   const clubControlSignal =
     firstClub !== null &&
-    (getRank(firstClub.card) === 12 || getRank(firstClub.card) === 11);
+    getRank(firstClub.card) >= 10 &&
+    getRank(firstClub.card) <= 12 &&
+    firstClub.card !== TRANSFORMER;
   const transformerGiveawaySignal =
     firstClub !== null && firstClub.card === TRANSFORMER;
+
+  const seatClubLeads: CardPlay[] = [];
+  for (const trick of [...obs.trickHistory, obs.currentTrick]) {
+    if (trick.leader === seat && trick.plays.length > 0 && getSuit(trick.plays[0].card) === 0) {
+      seatClubLeads.push(trick.plays[0]);
+    }
+  }
+  const clubExhaustionSignal =
+    seatClubLeads.length >= 2 &&
+    seatClubLeads[0].position === seat &&
+    seatClubLeads[1].position === seat;
+  const clubOtherShapeSignal =
+    seatClubLeads.length === 1 &&
+    firstClub !== null &&
+    getRank(firstClub.card) >= 10 &&
+    getRank(firstClub.card) <= 12 &&
+    obs.trickHistory.some(
+      (trick) => trick.leader === seat &&
+        trick.plays.length > 0 &&
+        getSuit(trick.plays[0].card) !== 0 &&
+        trick.plays[0].card !== firstClub.card,
+    );
+  const diamondSheepCircleSignal =
+    seat === obs.self &&
+    isFirstSuitLeadOpportunity(obs, 1, seat) &&
+    getSuit(first?.card ?? -1) === 1 &&
+    (() => {
+      const diamonds = obs.ownHand.filter((card) => getSuit(card) === 1);
+      return diamonds.length >= 4 &&
+        diamonds.some((card) => getRank(card) >= 10);
+    })();
 
   return {
     seat,
@@ -172,6 +217,9 @@ export function readSeatSignals(
     litSheepDiamondSignal,
     clubControlSignal,
     transformerGiveawaySignal,
+    clubOtherShapeSignal,
+    clubExhaustionSignal,
+    diamondSheepCircleSignal,
   };
 }
 
@@ -200,5 +248,8 @@ export function readTeamSignals(obs: PlayObservation): TeamSignalRead {
     selfClubControlSignal: self.clubControlSignal,
     partnerTransformerGiveawaySignal: partner.transformerGiveawaySignal,
     selfTransformerGiveawaySignal: self.transformerGiveawaySignal,
+    partnerClubOtherShapeSignal: partner.clubOtherShapeSignal,
+    partnerClubExhaustionSignal: partner.clubExhaustionSignal,
+    selfDiamondSheepCircleSignal: self.diamondSheepCircleSignal,
   };
 }

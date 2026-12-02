@@ -397,7 +397,7 @@ function buildRawIntents(
       source: 'convention',
       targetSeat: seat,
       evidence: [
-        `${seatName(seat)}首次领出 ♣A/♣K，按约定表示没有困难、可以接变压器`,
+        `${seatName(seat)}首次领出 ♣A/♣K/♣Q，按约定表示没有困难、可以接变压器`,
       ],
       firstSeenTrick: firstClub?.trickNumber ?? null,
     });

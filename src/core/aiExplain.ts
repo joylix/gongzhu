@@ -397,7 +397,7 @@ function cardSpecificReasons(
         (leadRank === 12 || leadRank === 11) &&
         card === TRANSFORMER
       ) {
-        reasons.push('搭档用 ♣A/♣K 表示可以接变压器，跟 ♣10 把变压器交给搭档。');
+        reasons.push('搭档用 ♣A/♣K/♣Q 表示可以接变压器，跟 ♣10 把变压器交给搭档。');
       }
       if (
         signals.partnerTransformerGiveawaySignal &&
