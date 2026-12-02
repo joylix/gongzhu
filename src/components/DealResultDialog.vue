@@ -443,7 +443,7 @@ function undoLastPlay(): void {
         </div>
         <div class="dr-footer-actions">
           <el-button
-            v-if="store.canUndoHumanPlay"
+            v-if="store.canUndoHumanPlay && !store.networkMode"
             size="small"
             :title="`可回退 ${store.undoStepsRemaining} 步，直至本副最初状态`"
             @click="undoLastPlay"
@@ -452,9 +452,15 @@ function undoLastPlay(): void {
           </el-button>
           <el-button @click="openDealReplay">查看本副打牌过程</el-button>
           <el-button @click="store.closeDealResult()">关闭</el-button>
-          <el-button type="primary" size="large" @click="store.advanceAfterDeal()">
+          <el-button
+            v-if="!store.networkMode || store.networkIsOwner"
+            type="primary"
+            size="large"
+            @click="store.advanceAfterDeal()"
+          >
             {{ store.nextStepLabel || '下一副' }}
           </el-button>
+          <span v-else class="dr-footer-note">等待房主进入下一副…</span>
         </div>
       </div>
     </template>

@@ -118,7 +118,7 @@ function bestAllRedProgressTarget(
  * 该家的全红就已经不可能，不能再拿“已收红桃进度”当作威胁或保护对象。
  * 因此这里把“其他家已收红桃”的硬事实纳入压力计算。
  */
-function allRedPressure(threat: ThreatModel, pos: Position): number {
+export function allRedPressure(threat: ThreatModel, pos: Position): number {
   const otherHasHearts = ALL_POSITIONS.some(
     (other) => other !== pos && threat.seat[other].confirmed.hearts > 0,
   );
@@ -132,6 +132,11 @@ function allRedPressure(threat: ThreatModel, pos: Position): number {
  * 己方已经接近 -1000 时，本局大概率已经输掉；如果敌方既不可能冲过 +1000，
  * 也没有满贯路线，再拿自己的负分去破敌全红并不能改变结果，只会继续放大
  * 己方损失。此时保留“不要主动喂给目标”的惩罚，但降低主动破红的溢价。
+ *
+ * 还要看“破坏本身会不会把己方推过 -1000”：即使当前小分还没到 -700，如果
+ * 剩余负分风险（猪、大红桃、可能落地的负变压器）足以让己方越过 -1000，
+ * 而敌方全红又拿不到 +1000/满贯，就不值得为破红再吃一笔放大损失。敌方同伴
+ * 亮变压器时，剩余负分会被放大 4 倍，这种容忍更明显。
  */
 export function breakAllRedValueFactor(
   obs: PlayObservation,
@@ -139,11 +144,30 @@ export function breakAllRedValueFactor(
   threat: ThreatModel,
 ): number {
   const ownSmall = knowledge.smallScores[obs.team];
-  if (ownSmall > -700) return 1;
   const oppCanReach1000 = threat.opp.pPositive1000 > 0.3;
   const oppCanSlam =
     threat.opp.pGrandSlamAny > 0.15 || threat.opp.maxGrandSlamProgress >= 0.66;
-  return oppCanReach1000 || oppCanSlam ? 1 : 0.2;
+  if (oppCanReach1000 || oppCanSlam) return 1;
+
+  const transformerHolder = knowledge.litBy[TRANSFORMER];
+  const opponentTransformerLit =
+    knowledge.litCards.includes(TRANSFORMER) &&
+    transformerHolder !== undefined &&
+    !isOwnTeam(transformerHolder, obs);
+  const transformerMultiplier = opponentTransformerLit
+    ? 4
+    : knowledge.litCards.includes(TRANSFORMER)
+      ? 2
+      : 1;
+  const breakExposure =
+    threat.remaining.negativeRiskValue * transformerMultiplier;
+  const alreadyHopeless = ownSmall <= -700;
+  const wouldCrossNegative1000 = ownSmall - breakExposure <= -1000;
+
+  if (!alreadyHopeless && !wouldCrossNegative1000) return 1;
+  // 敌方亮变时，破红吃进的负分会被放大 4 倍；此时连“主动破红的小溢价”
+  // 也不应保留，只留下“不要把红桃喂给目标”的硬惩罚。
+  return opponentTransformerLit ? 0 : 0.2;
 }
 
 /**
@@ -405,6 +429,14 @@ function heartDumpLeadValue(
     threat.opp.maxAllRedProgress * 0.9,
   );
   if (oppAllRedRisk > 0.35) return 0;
+
+  // 己方或同伴仍有全红路线时，任何一张小红桃落到其他家都会直接拆掉全红；
+  // 尤其自己红桃少于 4 张时，全红只能靠旁门控牌，过程中不能先“送”红桃。
+  const ownAllRedRisk = Math.max(
+    allRedPressure(threat, obs.self),
+    allRedPressure(threat, obs.partner),
+  );
+  if (ownAllRedRisk >= 0.2) return 0;
 
   const partner = threat.seat[obs.partner];
   const partnerAtRisk =
@@ -841,6 +873,11 @@ export function cardThreatValue(
   const partnerThreat = seatThreat(threat, obs.partner);
   const selfThreat = seatThreat(threat, obs.self);
   const breakAllRedFactor = breakAllRedValueFactor(obs, knowledge, threat);
+  const partnerAllRedPressure = allRedPressure(threat, obs.partner);
+  // 搭档已经收过一轮以上红桃且红桃进度明显时，按“正在收全红”处理。
+  // 此时红桃对搭档是正分材料，不能再套用“收红桃会被变压器负向放大”的惩罚。
+  const partnerCollectingHearts =
+    collector === obs.partner && partnerAllRedPressure >= 0.25;
 
   let value = 0;
 
@@ -927,7 +964,11 @@ export function cardThreatValue(
       // 己方收红桃破敌全红才享受溢价；喂给敌方始终是负价值，不受成本系数影响。
       value += (own ? 20 * breakAllRedFactor : -20) * pressure;
     }
-    if (hasMode(threat, 'protect-transformer') && collector === obs.partner) {
+    if (
+      hasMode(threat, 'protect-transformer') &&
+      collector === obs.partner &&
+      !partnerCollectingHearts
+    ) {
       const multiplier = knowledge.litCards.includes(TRANSFORMER) ? 4 : 2;
       value -= Math.abs(points) * (multiplier - 1) * collectorThreat.pTransformerNegative;
     }
@@ -1859,7 +1900,7 @@ function litPigPenLeadValue(
   knowledge: PublicKnowledge,
   threat: ThreatModel,
 ): number {
-  if (!isOrdinaryTargetMode(threat)) return 0;
+  if (collectingPigForSlam(threat)) return 0;
   if (!knowledge.litCards.includes(PIG)) return 0;
   if (!knowledge.keyCards.pig.remaining) return 0;
   const litBy = knowledge.litBy[PIG];
@@ -1867,6 +1908,46 @@ function litPigPenLeadValue(
   if (getSuit(card) !== 3 || card === PIG) return 0;
   if (getRank(card) < 11) return 0; // 只认 ♠K/♠A 两张猪圈
   return 12;
+}
+
+/** 自己或搭档正在收猪冲满贯：此时应保留 ♠K/♠A，而不是跑掉猪圈。 */
+function collectingPigForSlam(threat: ThreatModel): boolean {
+  return hasMode(threat, 'own-slam') || hasMode(threat, 'partner-slam');
+}
+
+/**
+ * 敌方亮猪时，跟牌也要主动“跑猪圈”。
+ *
+ * 规则：敌方亮猪、自己并不打算收猪冲满贯，且黑桃不长时，第一轮黑桃就应该
+ * 把 ♠K/♠A 打掉，趁猪还没出现先卸掉会把自己和猪绑定的控制张。
+ * 这与是否盖过搭档的赢墩无关：哪怕搭档当前赢着，自己留着 ♠K/♠A 也只是把
+ * 收猪风险推迟到下一轮。
+ *
+ * 黑桃 ≤3 张时坚决跑；4 张时给较小溢价，让位给控局判断；5 张以上保留
+ * ♠K/♠A 作为控局张，先把小黑桃打光，再决定是否收猪/破满贯。
+ */
+function litPigPenFollowValue(
+  card: number,
+  obs: PlayObservation,
+  knowledge: PublicKnowledge,
+  threat: ThreatModel,
+): number {
+  if (!knowledge.litCards.includes(PIG)) return 0;
+  if (!knowledge.keyCards.pig.remaining) return 0;
+  const litBy = knowledge.litBy[PIG];
+  if (!litBy || isOwnTeam(litBy, obs)) return 0;
+  if (knowledge.currentTrick.leadSuit !== 3) return 0;
+  // 只在第一轮黑桃跑猪圈；后续轮次再跑，猪可能已经落到自己手里。
+  if (completedSuitTricks(obs, 3) > 0) return 0;
+  if (getSuit(card) !== 3 || card === PIG || getRank(card) < 11) return 0;
+  if (knowledge.currentTrick.plays.some((play) => play.card === PIG)) return 0;
+  // 猪在自己手里时，“跑猪圈”没有意义，应该想办法把猪送出去。
+  if (knowledge.ownHand.includes(PIG)) return 0;
+  if (collectingPigForSlam(threat)) return 0;
+  const spades = knowledge.ownHand.filter((held) => getSuit(held) === 3);
+  if (spades.length <= 3) return 28;
+  if (spades.length === 4) return 22;
+  return 0;
 }
 
 /**
@@ -2356,6 +2437,43 @@ function leadShapeValue(
 }
 
 /**
+ * 连张荣誉牌的领出次序。
+ *
+ * 持 ♦KQ 时先出 ♦K，等于告诉同伴“我可能还有 ♦Q”；先出 ♦Q 则是在否认自己
+ * 持有 ♦K，同伴之后很容易把 ♦K 判给对手。♦QJ、♦J10 同理：先出连张中较大的
+ * 一张，既保留“下面还有一张”的公开信息，也不会把较小的牌先送出去。
+ *
+ * 只处理 J 以上的连续连张；红桃另有 HAKQ/HAKJ 的专门次序，不在这里重复。
+ * 同一花色里如果同时握有更高的相邻牌，跟在这张后面出就是错误次序。
+ */
+function consecutiveHonorLeadValue(
+  card: number,
+  obs: PlayObservation,
+  knowledge: PublicKnowledge,
+): number {
+  if (obs.currentTrick.plays.length !== 0) return 0;
+  const suit = getSuit(card);
+  if (suit === 2) return 0;
+  const rank = getRank(card);
+  // 只覆盖 J/Q/K 这一档；A/K 的先后由 ♣A/♣K 交接信号单独处理，
+  // 低牌连张由 P53 在特定局面单独处理。
+  if (rank < 9 || rank > 11) return 0;
+
+  const ranks = knowledge.ownHand
+    .filter((held) => getSuit(held) === suit)
+    .map(getRank);
+  const hasHigherAdjacent = ranks.includes(rank + 1);
+  const hasLowerAdjacent = ranks.includes(rank - 1);
+
+  // 下面还有相邻大牌：这张是连张的顶端，先出它才能发出正确信号。
+  if (!hasHigherAdjacent && hasLowerAdjacent) return 4;
+  // Q/J 上面还有相邻大牌：先出这张等于否认上面那张，扣分并把次序让给更大的牌。
+  // K 上面的 A 不在此列，避免和“先出 A 表示还有 K”的上手信号打架。
+  if (hasHigherAdjacent && rank < 11) return -3;
+  return 0;
+}
+
+/**
  * P53：不收满贯时，连续大牌优先从最大牌开始卸载。
  *
  * 持连续大牌却先出小牌会暴露控制结构，也容易把低牌留到明番或关键牌墩。
@@ -2423,7 +2541,9 @@ function pigCircleProtectionLeadValue(
     obs.litBy[SHEEP] === obs.partner;
   if (partnerNeed) return 10;
   if (hasMode(threat, 'own-slam') || hasMode(threat, 'partner-slam')) return 0;
-  return -18;
+  // 4 张黑桃仍可以先跑猪圈，只是不像 ≤3 张那样坚决；5 张以上才明确
+  // 留 ♠K/♠A 控局，先把小黑桃打光。
+  return spades.length === 4 ? -6 : -18;
 }
 
 /**
@@ -2733,6 +2853,7 @@ function leadSafety(
   value += pigPenLead;
   value += litTransformerHighClubLeadValue(card, obs, knowledge, threat);
   value += consecutiveTopLeadValue(card, obs, knowledge, threat);
+  value += consecutiveHonorLeadValue(card, obs, knowledge);
   value += pigCircleProtectionLeadValue(card, obs, knowledge, threat);
   value += postPigLitSheepDiamondValue(card, obs, knowledge);
   value += forcedDiscardLeadValue(card, obs, knowledge, threat, pWin);
@@ -2825,6 +2946,7 @@ function followSafety(
   value += downstreamSheepCoverValue(card, obs, knowledge, threat);
   value += downstreamSheepPreCoverValue(card, obs, knowledge, threat);
   value += partnerPigCoverRetentionValue(card, obs, knowledge, threat);
+  value += litPigPenFollowValue(card, obs, knowledge, threat);
   value += sheepSignalPlayValue(card, obs, knowledge, signals);
   value += partnerClubControlFollowValue(card, obs, knowledge, threat, pWin, signals);
   value += partnerTransformerGiveawayFollowValue(card, obs, knowledge, threat, pWin, signals);
@@ -2981,6 +3103,16 @@ function heartADisposalValue(
     }
     if (partnerThreat.confirmed.hearts >= 12 && partnerNegative < 0.4) return -25 * valueScale;
 
+    // 刚用大红桃抢下红桃墩、手里还剩 ♥A + 小红桃时，最佳路线通常不是立刻
+    // 兑现 ♥A（那会再收进一圈红桃），而是领一门有 A/K 兜底的低牌让同伴上手，
+    // 再把 ♥A 垫到同伴的赢墩上。既然存在这条路线，就不再奖励提前落 ♥A。
+    if (
+      lastTrickWonBySelfWithHeartCover(obs) &&
+      hasStrandedHeartDumpRoute(obs, knowledge, threat)
+    ) {
+      return 0;
+    }
+
     // 前期落 ♥A 的收益：把负分损失封顶，避免后期被逼吃整圈大牌；
     // 同时 ♥A 只要被自己收下，敌方就不可能再收齐 13 张红桃。
     const early = Math.max(0, 4 - knowledge.tricksPlayed);
@@ -2998,6 +3130,242 @@ function heartADisposalValue(
   ) {
     return 10 * valueScale * breakAllRedFactor;
   }
+  return 0;
+}
+
+/** 上一墩是否由自己用非 ♥A 的大红桃（K/Q/J/T）抢下。 */
+function lastTrickWonBySelfWithHeartCover(obs: PlayObservation): boolean {
+  const last = obs.trickHistory[obs.trickHistory.length - 1];
+  if (!last || last.winner !== obs.self || last.firstLedSuit !== 2) return false;
+  const ownPlay = last.plays.find((play) => play.position === obs.self);
+  if (!ownPlay || getSuit(ownPlay.card) !== 2) return false;
+  return ownPlay.card !== HEART_A && getRank(ownPlay.card) >= 9;
+}
+
+/**
+ * 自己是否具备“先领旁门低牌让同伴上手、再把 ♥A 垫出去”的路线。
+ *
+ * 前提是没有全红/满贯主线、♥A 不是控制张、自己已有缺门，并且手里有一门
+ * 同时持有 A/K 兜底和低张的旁门：领低张失败时仍能用 A/K 收回出牌权。
+ */
+function hasStrandedHeartDumpRoute(
+  obs: PlayObservation,
+  knowledge: PublicKnowledge,
+  threat: ThreatModel,
+): boolean {
+  if (knowledge.tricksRemaining < 3) return false;
+  const ownHearts = knowledge.ownHand.filter((held) => getSuit(held) === 2);
+  if (!ownHearts.includes(HEART_A) || ownHearts.length > 5) return false;
+
+  const selfThreat = threat.seat[obs.self];
+  const partnerThreat = threat.seat[obs.partner];
+  if (selfThreat.pAllRed >= 0.2 || partnerThreat.pAllRed >= 0.2) return false;
+  if (selfThreat.pGrandSlam >= 0.2 || partnerThreat.pGrandSlam >= 0.2) return false;
+  if (partnerThreat.pTransformerNegative >= 0.4) return false;
+  if (
+    hasMode(threat, 'own-allred') ||
+    hasMode(threat, 'partner-allred') ||
+    hasMode(threat, 'own-slam') ||
+    hasMode(threat, 'partner-slam') ||
+    hasMode(threat, 'break-opp-allred') ||
+    hasMode(threat, 'break-opp-slam')
+  ) {
+    return false;
+  }
+
+  const hasVoidSuit = ([0, 1, 3] as SuitIndex[]).some(
+    (suit) => !knowledge.ownHand.some((held) => getSuit(held) === suit),
+  );
+  if (!hasVoidSuit) return false;
+
+  return ([0, 1, 3] as SuitIndex[]).some((suit) => {
+    if (knowledge.voids[obs.partner][suit]) return false;
+    const cards = knowledge.ownHand.filter((held) => getSuit(held) === suit);
+    const hasControl = cards.some((held) => getRank(held) >= 11);
+    const hasLowExit = cards.some(
+      (held) =>
+        getRank(held) < 9 &&
+        held !== PIG &&
+        held !== SHEEP &&
+        held !== TRANSFORMER,
+    );
+    return hasControl && hasLowExit;
+  });
+}
+
+/**
+ * 抢下红桃墩后的下一手：领“有 A/K 兜底的旁门低张”，为同伴创造上手机会，
+ * 再把 ♥A 垫到同伴的赢墩上，避免自己兑现 ♥A 时又收进一圈红桃。
+ */
+function strandedHeartDumpLeadValue(
+  card: number,
+  obs: PlayObservation,
+  knowledge: PublicKnowledge,
+  threat: ThreatModel,
+  pWin: Record<Position, number>,
+): number {
+  if (knowledge.currentTrick.plays.length > 0) return 0;
+  if (!lastTrickWonBySelfWithHeartCover(obs)) return 0;
+  if (!hasStrandedHeartDumpRoute(obs, knowledge, threat)) return 0;
+  if (getSuit(card) === 2) return 0;
+  if (getRank(card) >= 9) return 0;
+  if (card === PIG || card === SHEEP || card === TRANSFORMER) return 0;
+
+  const suit = getSuit(card);
+  if (knowledge.voids[obs.partner][suit]) return 0;
+  const hasControl = knowledge.ownHand.some(
+    (held) => getSuit(held) === suit && getRank(held) >= 11,
+  );
+  if (!hasControl) return 0;
+  if (pWin[obs.partner] < 0.1) return 0;
+
+  const ownRisk = knowledge.ownHand
+    .filter((held) => held === HEART_A || (getSuit(held) === 2 && getRank(held) >= 9))
+    .reduce((sum, held) => sum + Math.abs(effectiveHeartValue(held, knowledge)), 0);
+  const outsideRisk = Math.max(0, threat.remaining.negativeRiskValue - ownRisk);
+  const exposure = ownRisk + outsideRisk * 0.5;
+  return exposure * 0.5;
+}
+
+/**
+ * 手持 ♥A + 另一张大红桃、红桃很短、且没有全红/满贯路线时的“滞留大牌”修正。
+ *
+ * 这类牌型的 ♥A 不是控制张，而是负担：继续跟小红桃虽然能把眼前一墩让给敌方，
+ * 但 A/Q 仍留在手里，之后总有一墩会被迫用大红桃吃进，收下整圈红桃甚至猪。
+ * 若本墩是红桃、敌方当前赢墩，且自己有缺门可以之后垫掉 ♥A，就应使用
+ * 刚好能赢的最小大牌（通常是 ♥Q）抢下领出权，再改走旁门把 ♥A 送出去。
+ *
+ * 这里只修正“跟小红桃 vs 用大红桃抢墩”的路线差，不改变全红/满贯/破红主线。
+ */
+function strandedHeartInitiativeValue(
+  card: number,
+  obs: PlayObservation,
+  knowledge: PublicKnowledge,
+  threat: ThreatModel,
+  candidateWins: boolean,
+): number {
+  if (getSuit(card) !== 2) return 0;
+  if (knowledge.currentLeadSuit !== 2 || knowledge.currentTrick.plays.length === 0) {
+    return 0;
+  }
+  if (knowledge.tricksRemaining < 3) return 0;
+
+  const ownHearts = knowledge.ownHand.filter((held) => getSuit(held) === 2);
+  if (!ownHearts.includes(HEART_A)) return 0;
+  if (ownHearts.length > 5) return 0;
+  const coverHearts = ownHearts.filter(
+    (held) => held !== HEART_A && getRank(held) >= 9,
+  );
+  if (coverHearts.length === 0) return 0;
+
+  // 自己或同伴仍有全红/满贯路线时，♥A 是控制张，不能按“滞留负分”处理。
+  const selfThreat = threat.seat[obs.self];
+  const partnerThreat = threat.seat[obs.partner];
+  if (selfThreat.pAllRed >= 0.2 || partnerThreat.pAllRed >= 0.2) return 0;
+  if (selfThreat.pGrandSlam >= 0.2 || partnerThreat.pGrandSlam >= 0.2) return 0;
+  if (
+    hasMode(threat, 'own-allred') ||
+    hasMode(threat, 'partner-allred') ||
+    hasMode(threat, 'own-slam') ||
+    hasMode(threat, 'partner-slam') ||
+    hasMode(threat, 'break-opp-allred') ||
+    hasMode(threat, 'break-opp-slam')
+  ) {
+    return 0;
+  }
+
+  // 同伴当前赢墩时，跟牌把红桃喂给同伴即可，不要用大红桃抢同伴的墩。
+  if (knowledge.currentWinner === obs.partner) return 0;
+
+  // “抢墩”只应使用刚好能赢的最小大牌。如果手里更小的红桃本来就够赢，
+  // 再用 ♥Q/♥K 抢墩只会白白消耗控制张，不能给奖励。
+  const bestPlayedHeart = knowledge.currentTrick.plays.reduce(
+    (best, play) =>
+      getSuit(play.card) === 2 ? Math.max(best, getRank(play.card)) : best,
+    -1,
+  );
+  const lowestWinningHeart = [...ownHearts]
+    .filter((held) => getRank(held) > bestPlayedHeart)
+    .sort((a, b) => getRank(a) - getRank(b))[0];
+
+  // 必须有至少一门缺门，赢下领出权后才能把 ♥A 垫到旁门墩上。
+  const hasVoidSuit = ([0, 1, 3] as SuitIndex[]).some(
+    (suit) => !knowledge.ownHand.some((held) => getSuit(held) === suit),
+  );
+  if (!hasVoidSuit) return 0;
+
+  // 滞留风险：自己手里的 ♥A + 大牌，加上场上仍未落地的猪/大红桃。
+  const ownRisk = ownHearts
+    .filter((held) => held === HEART_A || getRank(held) >= 9)
+    .reduce((sum, held) => sum + Math.abs(effectiveHeartValue(held, knowledge)), 0);
+  const outsideRisk = Math.max(0, threat.remaining.negativeRiskValue - ownRisk);
+  const exposure = ownRisk + outsideRisk * 0.5;
+
+  const isCover =
+    card !== HEART_A && getRank(card) >= 9 && card === lowestWinningHeart;
+  if (isCover && candidateWins) {
+    // 抢下领出权，之后可改走缺门/同伴赢墩把 ♥A 垫出去。
+    return exposure * 0.9;
+  }
+  if (card !== HEART_A && getRank(card) < 9 && !candidateWins) {
+    // 继续跟小红桃，把 AQ 留在手里，等于把整圈负分推迟到更危险的时刻。
+    return -exposure * 0.5;
+  }
+  return 0;
+}
+
+/**
+ * 残局“先兑现确定赢墩，再领小牌擒亮羊”的次序。
+ *
+ * 典型局面：自己持 ♣A + 小 ♦，敌方亮羊者只剩“♦J + 一张 ♦”，同伴持 ♦A。
+ * 正确次序是先拔 ♣A：亮羊者若缺梅花，就被迫在这一墩垫牌——垫羊则我们直接
+ * 收下，垫掉另一张 ♦ 则羊成单张。之后领小 ♦，亮羊者只能出羊，同伴用 ♦A
+ * 擒住。若先领小 ♦，同伴被迫提前交掉 ♦A，羊仍留在敌方手里；等最后一张 ♦
+ * 再被打出时，敌方的羊反而白落。
+ *
+ * 这里只修正“手里已有可兑现的旁门最大张”且“亮羊者对该门已公开缺门”的
+ * 次序差，不改变其他残局路线。
+ */
+function litSheepStripOrderValue(
+  card: number,
+  obs: PlayObservation,
+  knowledge: PublicKnowledge,
+): number {
+  const lateGame = obs.ownHand.length <= 5 || knowledge.tricksRemaining <= 5;
+  if (!lateGame) return 0;
+  if (obs.currentTrick.plays.length !== 0) return 0;
+  if (!knowledge.litCards.includes(SHEEP)) return 0;
+  if (!knowledge.keyCards.sheep.remaining) return 0;
+
+  const holder =
+    knowledge.litBy[SHEEP] ?? knowledge.knownHolders.get(SHEEP) ?? null;
+  if (!holder || isOwnTeam(holder, obs)) return 0;
+
+  const sheepSuit = getSuit(SHEEP);
+  const lowSheepSuit = knowledge.ownHand.filter(
+    (held) =>
+      getSuit(held) === sheepSuit &&
+      held !== SHEEP &&
+      !isSuitMaster(held, knowledge),
+  );
+  if (lowSheepSuit.length === 0) return 0;
+
+  const strippers = knowledge.ownHand.filter((held) => {
+    if (getSuit(held) === sheepSuit) return false;
+    if (getSuit(held) === 2) return false;
+    if (held === PIG || held === SHEEP || held === TRANSFORMER) return false;
+    if (!isSuitMaster(held, knowledge)) return false;
+    if (effectiveCardPoints(held, knowledge) < 0) return false;
+    const suit = getSuit(held);
+    return (
+      knowledge.voids[holder][suit] ||
+      knowledge.softVoidConfidence[holder][suit] >= 0.7
+    );
+  });
+  if (strippers.length === 0) return 0;
+
+  if (strippers.includes(card)) return 28;
+  if (lowSheepSuit.includes(card)) return -28;
   return 0;
 }
 
@@ -3067,6 +3435,12 @@ function partnerCoordination(
   const selfThreat = threat.seat[obs.self];
   const partnerWin = pWin[partner];
   const selfWin = pWin[obs.self];
+  // 搭档已经收过一轮以上红桃，且其他家尚未收红桃时，视为正在冲全红。
+  // 不能只看 `pAllRed`：自己手里握着 ♥K 这类大牌时，边际概率会把它
+  // 当成“搭档收不到”，从而把搭档的全红概率算成 0，反而误判为需要
+  // “救”搭档离开红桃墩。
+  const partnerAllRedPressure = allRedPressure(threat, partner);
+  const partnerCollectingAllRed = partnerAllRedPressure >= 0.25;
   const currentWinner = obs.currentTrick.plays.length > 0
     ? obs.currentTrick.plays.reduce<CardPlay | null>((best, play) => {
         if (!best) return play;
@@ -3108,44 +3482,60 @@ function partnerCoordination(
     : 0;
 
   if (partnerWinning) {
-    if (partnerWin >= selfWin - 0.05) value += 7;
-    if (selfWin > partnerWin + 0.1) {
-      // 搭档可能持变且正在收负分牌时，接手本身就是保护，不能按“抢搭档的墩”扣分。
-      // 猪在墩里且自己更不可能持变时，接手同样是保护，不应被“抢搭档的墩”挡住。
-      const protectivePigTransfer = pigTransferRisk > 0.05;
-      const protecting =
-        protectivePigTransfer ||
-        partnerTransformerRisk > 0.35 ||
-        hasMode(threat, 'protect-transformer') ||
-        hasMode(threat, 'break-opp-slam') ||
-        hasMode(threat, 'break-opp-allred');
-      if (!protecting) value -= 12;
-      if (protectivePigTransfer) {
-        const multiplier = knowledge.litCards.includes(TRANSFORMER) ? 4 : 2;
-        value += Math.min(
-          160,
-          100 * (multiplier - 1) * pigTransferRisk * selfWin,
+    // “不抢搭档的赢墩”不是通用原则。只有在搭档正在收全红/满贯、
+    // 而自己不是同类目标时，才在特定条件下让墩：
+    // - 全红：不抢搭档的红桃墩；
+    // - 满贯：进入同一花色后几轮时，不盖搭档的牌。此时对手可能已经
+    //   缺门，会把羊/变压器/猪等关键牌垫给你，破坏搭档收满贯。
+    const selfCollecting =
+      selfThreat.pAllRed > 0.45 || selfThreat.pGrandSlam > 0.3;
+    if (!selfCollecting) {
+      const leadSuit = knowledge.currentLeadSuit;
+      const lateSuitRound =
+        leadSuit !== null && completedSuitTricks(obs, leadSuit) >= 1;
+      const deferForAllRed =
+        (partnerThreat.pAllRed > 0.45 || partnerCollectingAllRed) &&
+        getSuit(candidate) === 2;
+      const deferForSlam = partnerThreat.pGrandSlam > 0.3 && lateSuitRound;
+      if (deferForAllRed || deferForSlam) {
+        const strength = Math.max(
+          deferForAllRed
+            ? Math.max(partnerThreat.pAllRed, partnerAllRedPressure)
+            : 0,
+          deferForSlam ? partnerThreat.pGrandSlam : 0,
         );
+        if (partnerWin >= selfWin - 0.05) value += 8 * strength;
+        if (selfWin > partnerWin + 0.1) value -= 18 * strength;
       }
+    }
+
+    // 猪在墩里且自己更不可能持变时，接手是队内转移猪，不是“抢搭档的墩”。
+    if (selfWin > partnerWin + 0.1 && pigTransferRisk > 0.05) {
+      const multiplier = knowledge.litCards.includes(TRANSFORMER) ? 4 : 2;
+      value += Math.min(
+        160,
+        100 * (multiplier - 1) * pigTransferRisk * selfWin,
+      );
     }
   }
 
-  if (partnerThreat.pAllRed > 0.45) {
-    if (partnerWin > selfWin) value += 18 * partnerThreat.pAllRed;
-    if (selfWin > partnerWin && getSuit(candidate) === 2) {
-      value -= 14 * partnerThreat.pAllRed;
-    }
-  }
-  if (partnerThreat.pGrandSlam > 0.3) {
-    if (partnerWin > selfWin) value += 22 * partnerThreat.pGrandSlam;
-    if (selfWin > partnerWin) value -= 12 * partnerThreat.pGrandSlam;
-  }
+  // 自己也在收全红/满贯时，抢回主动权的价值更高。
   if (selfThreat.pAllRed > 0.45 || selfThreat.pGrandSlam > 0.3) {
-    if (selfWin > partnerWin) value += 16 * Math.max(selfThreat.pAllRed, selfThreat.pGrandSlam);
+    if (selfWin > partnerWin) {
+      value += 16 * Math.max(selfThreat.pAllRed, selfThreat.pGrandSlam);
+    }
   }
 
   // 搭档正被负分牌压着时，能接就接过来；接不过来时不再额外奖励“假装保护”。
-  if (partnerWinning && points < 0 && partnerTransformerRisk > 0.35) {
+  // 但搭档正在收全红、且本墩没有猪时，红桃对他是正分材料，不能再用
+  // “负向变压器放大”去奖励自己抢过搭档的红桃墩。猪本身仍是负分，
+  // 所以本墩有猪时保留原来的接手逻辑。
+  if (
+    partnerWinning &&
+    points < 0 &&
+    partnerTransformerRisk > 0.35 &&
+    (!partnerCollectingAllRed || pigInTrick)
+  ) {
     value -= 24 * partnerTransformerRisk;
     if (selfWin > partnerWin) value += 20 * partnerTransformerRisk;
     // 自己确实能把这张负分牌从搭档手里接走时，补偿“替搭档背锅”的损失，
@@ -3160,7 +3550,15 @@ function partnerCoordination(
     }
   }
   if (hasMode(threat, 'break-opp-slam') && partnerWin > selfWin) {
-    value += 8 * threat.opp.pGrandSlamAny;
+    const leadSuit = knowledge.currentLeadSuit;
+    const lateSuitRound =
+      leadSuit !== null && completedSuitTricks(obs, leadSuit) >= 1;
+    const trickHasScoringCard = obs.currentTrick.plays.some((item) =>
+      isScoringCard(item.card),
+    );
+    if (lateSuitRound || trickHasScoringCard) {
+      value += 8 * threat.opp.pGrandSlamAny;
+    }
   }
 
   return value;
@@ -3338,15 +3736,19 @@ export function scoreCandidateBreakdown(
     obs.currentTrick.plays.length === 0
       ? leadSafety(card, obs, knowledge, threat, pWin, signals)
       : followSafety(card, obs, knowledge, threat, points, partnerWinning, opponentWinning, pWin, signals);
-  const futureValue = endgameLineValue(
-    card,
-    obs,
-    knowledge,
-    threat,
-    pWin,
-    points,
-    candidateWins,
-  );
+  const futureValue =
+    endgameLineValue(
+      card,
+      obs,
+      knowledge,
+      threat,
+      pWin,
+      points,
+      candidateWins,
+    ) +
+    strandedHeartInitiativeValue(card, obs, knowledge, threat, candidateWins) +
+    strandedHeartDumpLeadValue(card, obs, knowledge, threat, pWin) +
+    litSheepStripOrderValue(card, obs, knowledge);
   const facts = buildKeyCardFacts(obs, knowledge);
   const factValue = keyCardFactValue(card, obs, facts);
   const jitterValue = jitter(obs, card) * 0.01;

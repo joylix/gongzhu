@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import { useGameStore } from '../store/game';
+import { useNetworkStore } from '../store/network';
 import {
   endReasonText,
   formatSigned,
@@ -13,6 +14,7 @@ import {
 import PigHeads from './PigHeads.vue';
 
 const store = useGameStore();
+const network = useNetworkStore();
 
 const winnerText = computed(() => {
   const winner = store.match.winner as TeamOrNone | null;
@@ -52,10 +54,18 @@ function openDealReplay(historyIndex: number): void {
 }
 
 function onRestart(): void {
+  if (store.networkMode) {
+    network.restartMatch();
+    return;
+  }
   store.startMatch(store.match.format);
 }
 
 function onLobby(): void {
+  if (store.networkMode) {
+    network.leaveRoom();
+    return;
+  }
   store.returnToIdle();
 }
 </script>
@@ -180,7 +190,7 @@ function onLobby(): void {
       </div>
 
       <div class="mr-audit">
-        <span>发牌审计：种子 #{{ store.match.seed }}</span>
+        <span>发牌审计：种子 #{{ store.networkMode ? '已隐藏' : store.match.seed }}</span>
         <span v-if="store.auditInfo">算法 {{ store.auditInfo.algorithmVersion }} · 发牌哈希 {{ store.auditInfo.dealHash }}</span>
         <span>每副牌支持按种子重放验证</span>
       </div>
@@ -199,7 +209,15 @@ function onLobby(): void {
         <span class="mr-footer-note">{{ teamName('A') }} vs {{ teamName('B') }}</span>
         <div>
           <el-button @click="onLobby">返回首页</el-button>
-          <el-button type="primary" size="large" @click="onRestart">再来一盘</el-button>
+          <el-button
+            v-if="!store.networkMode || store.networkIsOwner"
+            type="primary"
+            size="large"
+            @click="onRestart"
+          >
+            再来一盘
+          </el-button>
+          <span v-else class="mr-footer-note">等待房主再来一盘…</span>
         </div>
       </div>
     </template>

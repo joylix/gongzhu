@@ -15,7 +15,11 @@ import type { KeyCardFacts } from './aiFacts';
 import type { TableIntentRead } from './aiIntent';
 import { buildPublicKnowledge, type PublicKnowledge } from './aiKnowledge';
 import { buildSeatInsight, type SeatInsight } from './aiInsight';
-import { isFirstSuitLeadOpportunity, readTeamSignals } from './aiSignals';
+import {
+  completedSuitTricks,
+  isFirstSuitLeadOpportunity,
+  readTeamSignals,
+} from './aiSignals';
 import {
   estimateThreats,
   hasMode,
@@ -25,6 +29,7 @@ import {
   type ThreatModel,
 } from './aiThreat';
 import {
+  allRedPressure,
   isSuitMaster,
   ordinaryMiddleFollowValue,
   rankCandidates,
@@ -373,10 +378,38 @@ function cardSpecificReasons(
             : '当前墩无计分牌'
       }。`,
     );
-    if (partnerWinning && !breakdown.candidateWins) {
-      reasons.push('同伴已经领先本墩，跟小牌不抢，保留大牌控制后续。');
+    if (
+      partnerWinning &&
+      !breakdown.candidateWins &&
+      breakdown.partnerValue > 4
+    ) {
+      reasons.push(
+        '搭档正在收全红/满贯：这一墩让给搭档，避免在花色后几轮把关键牌垫到自己手里。',
+      );
     } else if (opponentWinning && !breakdown.candidateWins) {
       reasons.push('对手当前领先，优先垫出对团队风险最低的牌。');
+    }
+
+    const litByPig = knowledge.litBy[PIG];
+    const ownSpades = knowledge.ownHand.filter((held) => getSuit(held) === 3);
+    if (
+      knowledge.currentTrick.leadSuit === 3 &&
+      getSuit(card) === 3 &&
+      card !== PIG &&
+      getRank(card) >= 11 &&
+      knowledge.litCards.includes(PIG) &&
+      knowledge.keyCards.pig.remaining &&
+      litByPig !== undefined &&
+      litByPig !== obs.self &&
+      litByPig !== obs.partner &&
+      ownSpades.length <= 4 &&
+      completedSuitTricks(obs, 3) === 0 &&
+      !hasMode(threat, 'own-slam') &&
+      !hasMode(threat, 'partner-slam')
+    ) {
+      reasons.push(
+        '敌方亮猪且自己黑桃不长：第一轮黑桃就用 ♠K/♠A 跑掉猪圈，避免之后被迫收 ♠Q。',
+      );
     }
 
     if (ordinaryMiddleFollowValue(card, obs, knowledge, threat) > 0) {
@@ -437,7 +470,7 @@ function cardSpecificReasons(
   }
 
   if (breakdown.partnerValue > 4) {
-    reasons.push('与搭档配合：不抢搭档的赢墩，或把有利的牌喂给搭档。');
+    reasons.push('与搭档配合：把红桃/关键牌喂给正在收全红或满贯的搭档。');
   }
 
   if (breakdown.contextValue > 4 || breakdown.contextValue < -4) {
@@ -455,6 +488,19 @@ function cardSpecificReasons(
   }
 
   return reasons;
+}
+
+/**
+ * 搭档是否正在冲全红。
+ *
+ * `pAllRed` 在自己握着 ♥K 这类大牌时会被边际概率压成 0，所以同时看
+ * 搭档已经收下的红桃进度；只有其他家尚未收红桃时全红才仍然成立。
+ */
+function partnerCollectingAllRed(
+  obs: PlayObservation,
+  threat: ThreatModel,
+): boolean {
+  return allRedPressure(threat, obs.partner) >= 0.25;
 }
 
 /**
@@ -481,8 +527,13 @@ function assembleCandidateReasons(
   }
   reasons.push(...cardSpecificReasons(obs, knowledge, threat, breakdown, lateGame, facts));
 
+  // 搭档正在冲全红时，红桃对他是正分材料，不能再提示“保护变压器、
+  // 避免把红桃送进搭档收牌区”这种反向建议。
+  const modes = partnerCollectingAllRed(obs, threat)
+    ? threat.modes.filter((mode) => mode !== 'protect-transformer')
+    : threat.modes;
   // 当前威胁模式只取优先级最高的两条，避免说明过长。
-  for (const mode of threat.modes.slice(0, 2)) {
+  for (const mode of modes.slice(0, 2)) {
     const reason = MODE_REASONS[mode];
     if (reason) reasons.push(reason);
   }
@@ -524,7 +575,21 @@ export function analyzePlayDecision(
       ? ranked.find((item) => item.card === options.preferredCard) ?? ranked[0]
       : ranked[0];
   const lateGame = obs.ownHand.length <= 5 || knowledge.tricksRemaining <= 5;
-  const concern = principalConcern(threat);
+  const partnerAllRed = partnerCollectingAllRed(obs, threat);
+  const baseConcern = principalConcern(threat);
+  // 搭档已经收过一圈红桃时，全红路线应排在保护变压器、控羊、躲猪等
+  // 局部目标之前；只有更紧急的破敌路线/己方满贯才保留原主线。
+  const partnerAllRedOutranks =
+    baseConcern !== 'break-opp-slam' &&
+    baseConcern !== 'break-opp-allred' &&
+    baseConcern !== 'own-slam' &&
+    baseConcern !== 'partner-slam' &&
+    baseConcern !== 'own-allred';
+  const concern =
+    partnerAllRed && partnerAllRedOutranks ? 'partner-allred' : baseConcern;
+  const displayModes = partnerAllRed
+    ? threat.modes.filter((mode) => mode !== 'protect-transformer')
+    : threat.modes;
   const endgame = readEndgame(obs, knowledge, threat);
   const temperature = options.temperature ?? ANALYSIS_PROBABILITY_TEMPERATURE;
   const probabilities = scoreSoftmax(
@@ -574,7 +639,7 @@ export function analyzePlayDecision(
     probabilityMethod: `softmax(score/${temperature})`,
     principalConcern: concern,
     inference: inferenceWithConcern,
-    modes: [...threat.modes],
+    modes: [...displayModes],
     insight,
   };
 }
@@ -595,7 +660,21 @@ export function recommendPlay(
       ? ranked.find((item) => item.card === options.preferredCard) ?? ranked[0]
       : ranked[0];
   const lateGame = obs.ownHand.length <= 5 || knowledge.tricksRemaining <= 5;
-  const concern = principalConcern(threat);
+  const partnerAllRed = partnerCollectingAllRed(obs, threat);
+  const baseConcern = principalConcern(threat);
+  // 搭档已经收过一圈红桃时，全红路线应排在保护变压器、控羊、躲猪等
+  // 局部目标之前；只有更紧急的破敌路线/己方满贯才保留原主线。
+  const partnerAllRedOutranks =
+    baseConcern !== 'break-opp-slam' &&
+    baseConcern !== 'break-opp-allred' &&
+    baseConcern !== 'own-slam' &&
+    baseConcern !== 'partner-slam' &&
+    baseConcern !== 'own-allred';
+  const concern =
+    partnerAllRed && partnerAllRedOutranks ? 'partner-allred' : baseConcern;
+  const displayModes = partnerAllRed
+    ? threat.modes.filter((mode) => mode !== 'protect-transformer')
+    : threat.modes;
   const endgame = readEndgame(obs, knowledge, threat);
   const reasons = assembleCandidateReasons(
     obs,
@@ -634,7 +713,7 @@ export function recommendPlay(
         card: item.card,
         gap: Math.max(0, preferred.total - item.total),
       })),
-    modes: [...threat.modes],
+    modes: [...displayModes],
     principalConcern: concern,
     insight,
   };

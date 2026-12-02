@@ -22,6 +22,7 @@ import {
 } from '../models/card';
 import { sortHand } from '../core/rules';
 import { INTENT_LABELS, type IntentKind } from '../core/aiIntent';
+import type { ArchiveContentLevel, ArchiveScope, MatchArchive } from '../models/archive';
 
 const props = withDefaults(
   defineProps<{
@@ -45,9 +46,143 @@ const showAllEvents = ref(false);
 const archiveMessage = ref('');
 const archivePreview = shallowRef<ReturnType<typeof store.exportMatchArchive> | null>(null);
 const archiveInput = ref<HTMLInputElement | null>(null);
+/** 导出内容：仅原始牌例，或原始 + 全部推导信息。 */
+const exportContent = ref<ArchiveContentLevel>('full');
+/** 导出范围：当前这副 / 当前整局 / 指定局·副 / 全部局。 */
+const exportScope = ref<ArchiveScope>('current-deal');
+const exportRoundNumber = ref<number | null>(null);
+const exportDealIndex = ref<number | null>(null);
+/** 有导入归档时，可以选择导出当前对局还是导入归档。 */
+const exportSource = ref<'current' | 'imported'>('current');
+/** 记录当前预览来自哪里，避免导入归档存在时把当前对局预览标成“导入归档”。 */
+const archivePreviewSource = ref<'current' | 'imported' | null>(null);
 
-const activeArchive = computed(() => store.importedArchive ?? archivePreview.value);
-const archiveIsImported = computed(() => store.importedArchive !== null);
+const activeArchive = computed(() => archivePreview.value ?? store.importedArchive);
+const archiveIsImported = computed(
+  () =>
+    archivePreviewSource.value === 'imported' ||
+    (archivePreview.value === null && store.importedArchive !== null),
+);
+
+watch(
+  () => store.importedArchive,
+  (archive) => {
+    if (archive) {
+      exportSource.value = 'imported';
+      return;
+    }
+    exportSource.value = 'current';
+    if (archivePreviewSource.value === 'imported') {
+      archivePreview.value = null;
+      archivePreviewSource.value = null;
+    }
+  },
+  { immediate: true },
+);
+
+interface ExportDealChoice {
+  roundNumber: number;
+  dealIndex: number;
+  seed: number;
+}
+
+/** 导出范围选择器使用同一份副列表：导入归档时用归档 raw，否则用当前对局记录。 */
+const exportDealChoices = computed<ExportDealChoice[]>(() => {
+  const imported = exportSource.value === 'imported' ? store.importedArchive : null;
+  if (imported) {
+    return imported.raw.deals.map((deal) => ({
+      roundNumber: deal.roundNumber,
+      dealIndex: deal.index,
+      seed: deal.seed,
+    }));
+  }
+  return store.dealHistory.map((deal) => ({
+    roundNumber: deal.roundNumber,
+    dealIndex: deal.index,
+    seed: deal.seed,
+  }));
+});
+
+const exportRoundOptions = computed(() =>
+  [...new Set(exportDealChoices.value.map((deal) => deal.roundNumber))].sort((a, b) => a - b),
+);
+
+const exportDealOptions = computed(() =>
+  exportDealChoices.value.filter((deal) => deal.roundNumber === exportRoundNumber.value),
+);
+
+watch(
+  exportRoundOptions,
+  (rounds) => {
+    if (rounds.length === 0) {
+      exportRoundNumber.value = null;
+      exportDealIndex.value = null;
+      return;
+    }
+    if (exportRoundNumber.value === null || !rounds.includes(exportRoundNumber.value)) {
+      exportRoundNumber.value = rounds[rounds.length - 1];
+    }
+  },
+  { immediate: true },
+);
+
+watch(
+  exportDealOptions,
+  (deals) => {
+    if (deals.length === 0) {
+      exportDealIndex.value = null;
+      return;
+    }
+    if (exportDealIndex.value === null || !deals.some((deal) => deal.dealIndex === exportDealIndex.value)) {
+      exportDealIndex.value = deals[deals.length - 1].dealIndex;
+    }
+  },
+  { immediate: true },
+);
+
+const needsRoundSelect = computed(
+  () => exportScope.value === 'specific-round' || exportScope.value === 'specific-deal',
+);
+
+const exportContentHint = computed(() =>
+  exportContent.value === 'full'
+    ? '含关键张概率、推荐理由、各方意图与信号理解，文件更大'
+    : '仅临界分值、亮牌与逐张出牌，体积小且长期稳定',
+);
+
+const exportSelectionLabel = computed(() => {
+  const choices = exportDealChoices.value;
+  if (choices.length === 0) return '暂无可导出的牌副';
+  if (exportScope.value === 'all') return `全部 ${choices.length} 副`;
+  const last = choices[choices.length - 1];
+  if (exportScope.value === 'current-deal') {
+    return `第 ${last.roundNumber} 局第 ${last.dealIndex} 副（当前这副）`;
+  }
+  if (exportScope.value === 'current-round') {
+    const count = choices.filter((deal) => deal.roundNumber === last.roundNumber).length;
+    return `第 ${last.roundNumber} 局 · ${count} 副（当前整局）`;
+  }
+  if (exportScope.value === 'specific-deal') {
+    if (exportRoundNumber.value === null || exportDealIndex.value === null) {
+      return '请选择局与副';
+    }
+    return `第 ${exportRoundNumber.value} 局第 ${exportDealIndex.value} 副`;
+  }
+  if (exportRoundNumber.value === null) return '请选择局';
+  const count = choices.filter((deal) => deal.roundNumber === exportRoundNumber.value).length;
+  return `第 ${exportRoundNumber.value} 局 · ${count} 副`;
+});
+
+function archiveExportOptions(includeDerived: boolean) {
+  return {
+    includeDerived,
+    capture: includeDerived ? ('analysis' as const) : ('core' as const),
+    scope: exportScope.value,
+    roundNumber: exportRoundNumber.value ?? undefined,
+    dealIndex: exportDealIndex.value ?? undefined,
+    pretty: true,
+  };
+}
 
 /** 归档里第一个带“关键张事实”的决策，用于展示事实与三家意图。 */
 const archiveAnalysisExample = computed(() => {
@@ -266,34 +401,51 @@ function downloadJson(filename: string, text: string): void {
   URL.revokeObjectURL(url);
 }
 
-/** 导出原始牌谱：只含实际发生的发牌/亮牌/出牌/结算，可长期保存并换模型重建。 */
-function exportRawArchive(): void {
-  const archive = store.exportMatchArchive({ includeDerived: false });
-  downloadJson(
-    `gongzhu-archive-raw-seed-${archive.raw.match.seed}.json`,
-    store.exportMatchArchiveJson({ includeDerived: false }),
-  );
-  archiveMessage.value = `已导出原始牌谱 ${archive.raw.deals.length} 副（不含推导数据）`;
+/** 按当前选择导出：内容层级（raw/full）× 范围（当前副/当前局/指定副/全部局）。 */
+function exportSelectedArchive(): void {
+  const includeDerived = exportContent.value === 'full';
+  const options = archiveExportOptions(includeDerived);
+  const imported = exportSource.value === 'imported' ? store.importedArchive : null;
+  try {
+    const json = imported
+      ? store.exportArchiveJson(imported, options)
+      : store.exportMatchArchiveJson(options);
+    const archive = JSON.parse(json) as MatchArchive;
+    const contentTag = includeDerived ? 'full' : 'raw';
+    const scopeTag = archive.selection?.scope ?? 'all';
+    downloadJson(
+      `gongzhu-archive-${contentTag}-${scopeTag}-seed-${archive.raw.match.seed}.json`,
+      json,
+    );
+    archiveMessage.value = `已导出${includeDerived ? '全部信息' : '原始牌例'}：${
+      archive.selection?.label ?? '全部局'
+    }，共 ${archive.raw.deals.length} 副${
+      includeDerived ? ` / ${archive.derived?.summary.decisionCount ?? 0} 个决策快照` : ''
+    }`;
+  } catch (error) {
+    archiveMessage.value = `导出失败：${error instanceof Error ? error.message : String(error)}`;
+  }
 }
 
-/** 导出完整归档：原始数据 + 当前模型的推导数据。 */
-function exportDerivedArchive(): void {
-  const archive = store.exportMatchArchive({ includeDerived: true, capture: 'analysis' });
-  downloadJson(
-    `gongzhu-archive-full-seed-${archive.raw.match.seed}.json`,
-    store.exportMatchArchiveJson({ includeDerived: true, pretty: true }),
-  );
-  archiveMessage.value = `已导出完整归档 ${archive.raw.deals.length} 副（含 ${archive.derived?.deals.flatMap((deal) => deal.decisions).length ?? 0} 个决策快照）`;
-}
-
+/** 预览所选范围；导入归档时预览其切片，不改变导入状态。 */
 function previewArchive(includeDerived: boolean): void {
-  archivePreview.value = store.exportMatchArchive({
-    includeDerived,
-    capture: includeDerived ? 'analysis' : 'core',
-  });
-  archiveMessage.value = includeDerived
-    ? '已生成当前对局的完整归档预览（含推导数据）'
-    : '已生成当前对局的原始牌谱预览';
+  const imported = exportSource.value === 'imported' ? store.importedArchive : null;
+  try {
+    const options = archiveExportOptions(includeDerived);
+    if (imported) {
+      const json = store.exportArchiveJson(imported, options);
+      archivePreview.value = JSON.parse(json) as MatchArchive;
+      archivePreviewSource.value = 'imported';
+    } else {
+      archivePreview.value = store.exportMatchArchive(options);
+      archivePreviewSource.value = 'current';
+    }
+    archiveMessage.value = includeDerived
+      ? `已生成预览（含推导数据）：${exportSelectionLabel.value}`
+      : `已生成原始牌例预览：${exportSelectionLabel.value}`;
+  } catch (error) {
+    archiveMessage.value = `预览失败：${error instanceof Error ? error.message : String(error)}`;
+  }
 }
 
 function triggerArchiveImport(): void {
@@ -309,6 +461,8 @@ async function handleArchiveFile(event: Event): Promise<void> {
   const result = store.importMatchArchive(text);
   if (result.ok && result.archive) {
     archivePreview.value = result.archive;
+    archivePreviewSource.value = 'imported';
+    exportSource.value = 'imported';
     activeTab.value = 'archive';
     archiveMessage.value = `已导入 ${file.name}：${result.archive.raw.deals.length} 副`;
   } else {
@@ -320,16 +474,32 @@ function regenerateArchive(): void {
   const result = store.regenerateImportedArchive({ capture: 'analysis' });
   if (result.ok && result.archive) {
     archivePreview.value = result.archive;
+    archivePreviewSource.value = 'imported';
     archiveMessage.value = `已重建推导数据（模型 ${result.archive.derived?.model.analyzer ?? 'unknown'}）`;
   } else {
     archiveMessage.value = `重建失败：${result.error ?? '未知错误'}`;
   }
 }
 
+function clearImportedArchive(): void {
+  store.clearImportedArchive();
+  if (archivePreviewSource.value === 'imported') {
+    archivePreview.value = null;
+    archivePreviewSource.value = null;
+  }
+  archiveMessage.value = '已清除导入归档';
+}
+
 function exportSamples(): void {
-  const samples = store.exportArchiveSamples();
+  const source =
+    exportSource.value === 'imported'
+      ? store.importedArchive
+      : archivePreviewSource.value === 'current'
+        ? archivePreview.value
+        : store.exportMatchArchive(archiveExportOptions(true));
+  const samples = store.exportArchiveSamples(source ?? undefined);
   downloadJson(
-    `gongzhu-archive-samples-seed-${activeArchive.value?.raw.match.seed ?? store.match.seed}.json`,
+    `gongzhu-archive-samples-seed-${source?.raw.match.seed ?? store.match.seed}.json`,
     JSON.stringify(samples, null, 2),
   );
   archiveMessage.value = `已导出 ${samples.length} 条决策样本`;
@@ -370,7 +540,13 @@ function exportJson(): void {
         <span v-if="store.auditInfo">发牌哈希 <strong>{{ store.auditInfo.dealHash }}</strong></span>
         <span>事件 <strong>{{ store.events.length }}</strong> 条</span>
         <span>已记录 <strong>{{ store.dealHistory.length }}</strong> 副</span>
-        <el-button size="small" @click="exportJson">导出审计 JSON</el-button>
+        <el-button
+          size="small"
+          title="旧版审计格式：事件流水 + 逐副记录，供回归脚本导入"
+          @click="exportJson"
+        >
+          导出旧版审计 JSON
+        </el-button>
         <div class="archive-actions">
           <input
             ref="archiveInput"
@@ -379,8 +555,7 @@ function exportJson(): void {
             class="archive-file-input"
             @change="handleArchiveFile"
           />
-          <el-button size="small" @click="exportRawArchive">导出原始牌谱</el-button>
-          <el-button size="small" @click="exportDerivedArchive">导出完整归档</el-button>
+          <el-button size="small" @click="activeTab = 'archive'">牌例归档与导出</el-button>
           <el-button size="small" @click="triggerArchiveImport">导入归档</el-button>
         </div>
       </div>
@@ -594,18 +769,122 @@ function exportJson(): void {
           </template>
         </el-tab-pane>
 
-        <el-tab-pane label="牌例归档" name="archive">
+        <el-tab-pane label="导出与归档" name="archive">
           <div class="archive-intro">
             <strong>原始数据</strong>只记录实际发生的发牌、亮牌、逐张出牌、收牌与结算；
             <strong>推导数据</strong>包括关键张位置、缺门/必有花色、主要矛盾、推荐概率与理由，
             可完全由原始数据重新生成。换概率/推荐模型不会改动原始牌谱。
           </div>
 
+          <div class="archive-export-panel">
+            <div class="archive-export-head">
+              <div class="archive-export-title">
+                <strong>导出牌例 JSON</strong>
+                <span>先选数据来源、内容和范围，再点击右侧“导出数据”下载文件</span>
+              </div>
+              <el-button
+                type="primary"
+                size="small"
+                class="archive-export-button"
+                :disabled="exportDealChoices.length === 0"
+                @click="exportSelectedArchive"
+              >
+                导出数据（JSON）
+              </el-button>
+            </div>
+
+            <div class="export-fields">
+              <label v-if="store.importedArchive" class="export-field">
+                <span class="export-label">数据来源</span>
+                <el-select
+                  v-model="exportSource"
+                  size="small"
+                  class="export-select export-select-source"
+                >
+                  <el-option label="当前对局" value="current" />
+                  <el-option label="导入归档" value="imported" />
+                </el-select>
+              </label>
+
+              <label class="export-field">
+                <span class="export-label">数据内容</span>
+                <el-select
+                  v-model="exportContent"
+                  size="small"
+                  class="export-select export-select-content"
+                >
+                  <el-option label="仅原始牌例" value="raw" />
+                  <el-option label="原始 + 推导信息" value="full" />
+                </el-select>
+              </label>
+
+              <label class="export-field">
+                <span class="export-label">导出范围</span>
+                <el-select
+                  v-model="exportScope"
+                  size="small"
+                  class="export-select export-select-scope"
+                >
+                  <el-option label="当前这副" value="current-deal" />
+                  <el-option label="当前整局" value="current-round" />
+                  <el-option label="指定整局" value="specific-round" />
+                  <el-option label="指定局 / 副" value="specific-deal" />
+                  <el-option label="全部局" value="all" />
+                </el-select>
+              </label>
+
+              <label v-if="needsRoundSelect" class="export-field">
+                <span class="export-label">选择局</span>
+                <el-select
+                  v-model="exportRoundNumber"
+                  size="small"
+                  class="export-select export-select-round"
+                  placeholder="选择局"
+                >
+                  <el-option
+                    v-for="round in exportRoundOptions"
+                    :key="`export-round-${round}`"
+                    :label="`第 ${round} 局`"
+                    :value="round"
+                  />
+                </el-select>
+              </label>
+
+              <label v-if="exportScope === 'specific-deal'" class="export-field">
+                <span class="export-label">选择副</span>
+                <el-select
+                  v-model="exportDealIndex"
+                  size="small"
+                  class="export-select export-select-deal"
+                  placeholder="选择副"
+                >
+                  <el-option
+                    v-for="deal in exportDealOptions"
+                    :key="`export-deal-${deal.roundNumber}-${deal.dealIndex}`"
+                    :label="`第 ${deal.dealIndex} 副（种子 #${deal.seed}）`"
+                    :value="deal.dealIndex"
+                  />
+                </el-select>
+              </label>
+            </div>
+
+            <div class="export-summary">
+              <span class="export-label">将导出</span>
+              <strong>{{ exportSelectionLabel }}</strong>
+              <span class="export-hint">{{ exportContentHint }}</span>
+            </div>
+          </div>
+
           <div class="archive-toolbar">
-            <el-button size="small" @click="previewArchive(false)">预览当前原始牌谱</el-button>
-            <el-button size="small" @click="previewArchive(true)">用当前模型推导当前对局</el-button>
+            <span class="archive-toolbar-label">预览与工具</span>
+            <el-button size="small" @click="previewArchive(exportContent === 'full')">
+              预览所选内容
+            </el-button>
             <el-button size="small" :disabled="!store.importedArchive" @click="regenerateArchive">
               重建导入归档推导数据
+            </el-button>
+            <el-button size="small" :disabled="!store.importedArchive" @click="clearImportedArchive">
+              清除导入
             </el-button>
             <el-button size="small" @click="exportSamples">导出决策样本 JSON</el-button>
           </div>
@@ -631,6 +910,10 @@ function exportJson(): void {
               <div class="archive-kv">
                 <span class="summary-label">规模</span>
                 <span>{{ activeArchive.raw.deals.length }} 副 / {{ activeArchive.raw.rounds.length }} 局</span>
+              </div>
+              <div v-if="activeArchive.selection" class="archive-kv">
+                <span class="summary-label">范围</span>
+                <span>{{ activeArchive.selection.label }}</span>
               </div>
               <div class="archive-kv">
                 <span class="summary-label">出牌</span>
@@ -819,8 +1102,110 @@ function exportJson(): void {
 .archive-toolbar {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
   margin-bottom: 10px;
+}
+.archive-toolbar-label {
+  color: #8a9a90;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+.archive-export-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  margin-bottom: 10px;
+  border: 1px solid #d8e4d2;
+  border-radius: 10px;
+  background: #f7faf4;
+}
+.archive-export-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-bottom: 8px;
+  border-bottom: 1px dashed #dfe7d8;
+}
+.archive-export-title {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.archive-export-title strong {
+  color: #23382c;
+  font-size: 13px;
+}
+.archive-export-title span {
+  color: #7a8a80;
+  font-size: 11px;
+  line-height: 1.5;
+}
+.archive-export-button {
+  flex: none;
+}
+.export-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+.export-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.export-label {
+  color: #5c6c62;
+  font-size: 11px;
+  font-weight: 700;
+}
+.export-select {
+  width: 168px;
+}
+.export-select-source,
+.export-select-content {
+  width: 168px;
+}
+.export-select-scope {
+  width: 148px;
+}
+.export-select-round {
+  width: 120px;
+}
+.export-select-deal {
+  width: 220px;
+}
+.export-summary {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #eef4ea;
+}
+.export-summary strong {
+  color: #23382c;
+  font-size: 12px;
+}
+.export-hint {
+  color: #7a8a80;
+  font-size: 11px;
+  line-height: 1.5;
+}
+@media (max-width: 720px) {
+  .archive-export-button {
+    width: 100%;
+  }
+  .export-field,
+  .export-select {
+    width: 100%;
+  }
 }
 .archive-summary-grid {
   display: grid;

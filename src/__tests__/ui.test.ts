@@ -334,6 +334,62 @@ describe('UI 冒烟测试', () => {
     wrapper.unmount();
   });
 
+  it('导出与归档页用下拉分类选择，并可直接导出数据', async () => {
+    const wrapper = mount(App, {
+      attachTo: document.body,
+      global: { plugins: [ElementPlus] },
+    });
+    const store = useGameStore();
+    store.startMatch(5, 4242);
+    store.setAutoPilot(true);
+
+    let guard = 0;
+    while (store.phase !== 'scoring' && guard < 100) {
+      guard++;
+      vi.advanceTimersByTime(5000);
+    }
+    await nextTick();
+    await flushPromises();
+    expect(store.dealHistory.length).toBe(1);
+
+    store.openRecord(null, 'archive');
+    await nextTick();
+    await flushPromises();
+
+    expect(document.body.textContent).toContain('导出牌例 JSON');
+    const exportButton = [...document.body.querySelectorAll('button')].find((button) =>
+      button.textContent?.includes('导出数据（JSON）'),
+    ) as HTMLButtonElement | undefined;
+    expect(exportButton).toBeTruthy();
+    expect(exportButton!.disabled).toBe(false);
+
+    // 导出条件按“来源 / 内容 / 范围”分成下拉，不再挤成一排单选按钮。
+    const exportPanel = document.body.querySelector('.archive-export-panel');
+    expect(exportPanel).toBeTruthy();
+    expect(exportPanel!.querySelectorAll('.el-select').length).toBeGreaterThanOrEqual(2);
+    expect(exportPanel!.querySelectorAll('.el-radio-group').length).toBe(0);
+    expect(exportPanel!.textContent).toContain('数据内容');
+    expect(exportPanel!.textContent).toContain('导出范围');
+    expect(exportPanel!.textContent).toContain('将导出');
+
+    const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock');
+    const anchorClick = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+    exportButton!.click();
+    await nextTick();
+
+    expect(createObjectURL).toHaveBeenCalled();
+    expect(anchorClick).toHaveBeenCalled();
+    expect(document.body.textContent).toContain('已导出全部信息');
+
+    createObjectURL.mockRestore();
+    anchorClick.mockRestore();
+    store.setRecordVisible(false);
+    store.returnToIdle();
+    wrapper.unmount();
+  });
+
   it('盘终页按局列出已完成各副，点击可进入该副复盘', async () => {
     const wrapper = mount(App, {
       attachTo: document.body,

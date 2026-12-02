@@ -57,7 +57,9 @@ function auditOf(deals: DealRecord[]): unknown {
 describe('真实牌局回归集', () => {
   it('从审计 JSON 还原牌例、分数桶与标签', () => {
     const normal = makeRecord(1, 1, 1);
-    const slam = makeRecord(531, 2, 1);
+    // 种子 531 在当前策略下已不再打出满贯；126 在旧/新策略下都能稳定复现，
+    // 继续用它保证本用例确实覆盖“满贯桶/标签”这一分支。
+    const slam = makeRecord(126, 2, 1);
     const imported = importAuditExport(auditOf([normal, slam]));
 
     expect(imported.skipped).toHaveLength(0);
@@ -134,7 +136,7 @@ describe('真实牌局回归集', () => {
 
   it('候选与基线相同则配对差为 0', () => {
     const imported = importAuditExport(
-      auditOf([makeRecord(1, 1, 1), makeRecord(531, 2, 1)]),
+      auditOf([makeRecord(1, 1, 1), makeRecord(126, 2, 1)]),
     );
     const pack = createPolicyPack({ id: 'same' });
     const report = evaluateRegressionCorpus(imported.cases, pack, pack, {
@@ -148,7 +150,7 @@ describe('真实牌局回归集', () => {
 
   it('候选与基线不同会产生逐桶与逐标签汇总', () => {
     const imported = importAuditExport(
-      auditOf([makeRecord(1, 1, 1), makeRecord(531, 2, 1)]),
+      auditOf([makeRecord(1, 1, 1), makeRecord(126, 2, 1)]),
     );
     const candidate = createPolicyPack({ id: 'candidate', playWeights: { threatValue: 1 } });
     const baseline = createPolicyPack({ id: 'baseline' });

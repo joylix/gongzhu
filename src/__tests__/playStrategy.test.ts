@@ -474,6 +474,60 @@ describe('出牌概率层：团队配合与破坏', () => {
     expect(choosePlay(obs)).toBe(heartQueen);
   });
 
+  it('搭档冲满贯时，同一花色后几轮不盖搭档的牌，避免敌方缺门垫来关键牌', () => {
+    const clubAce = getCard(0, 12);
+    const clubTwo = getCard(0, 0);
+    const partnerClubKing = getCard(0, 11);
+    const completedClubTrick: Trick = {
+      leader: 'W',
+      plays: [
+        play('W', getCard(0, 3)),
+        play('N', getCard(0, 4)),
+        play('E', getCard(0, 5)),
+        play('S', getCard(0, 6)),
+      ],
+      winner: 'N',
+      points: 0,
+      firstLedSuit: 0,
+      isFirstLed: false,
+    };
+
+    const obs = observation({
+      ownHand: [clubAce, clubTwo],
+      ownOriginalHand: [clubAce, clubTwo],
+      legalCards: [clubAce, clubTwo],
+      handSizes: { S: 2, E: 8, N: 8, W: 8 },
+      collected: {
+        S: [],
+        E: [],
+        N: completedClubTrick.plays.map((item) => item.card),
+        W: [],
+      },
+      trickHistory: [completedClubTrick],
+      currentTrick: {
+        leader: 'W',
+        plays: [
+          play('W', getCard(0, 7)),
+          play('N', partnerClubKing),
+          play('E', getCard(0, 8)),
+        ],
+        leadSuit: 0,
+        isFirstLed: false,
+        isLastToPlay: true,
+      },
+    });
+
+    const { knowledge, threat } = threatFor(obs);
+    threat.seat.N.pAllRed = 0.6;
+    threat.seat.N.pGrandSlam = 0.6;
+    threat.modes = ['partner-slam', 'partner-allred'];
+
+    const overtake = scoreCandidateBreakdown(clubAce, obs, knowledge, threat);
+    const defer = scoreCandidateBreakdown(clubTwo, obs, knowledge, threat);
+    // ♣A 会盖过搭档的 ♣K；后几轮敌方可能已经缺门，正好把关键牌垫给自己。
+    expect(overtake.partnerValue).toBeLessThan(defer.partnerValue);
+  });
+
   it('已收两轮红桃且外面只剩大牌时，连续领红桃收尾而不是改领旁门', () => {
     // 北家亮过 ♥A 且已收下包含 ♥A 的两轮红桃；手里剩 ♥9/♥10/♥J，
     // 外面只剩 ♥Q/♥K。此时单张红桃的即时赢墩概率不高，但必须连续收。
@@ -1325,6 +1379,73 @@ describe('残局读牌：关键张位置、花色与主要矛盾', () => {
     );
     expect(choosePlay(obs)).toBe(heartAce);
   });
+
+  it('己方已收齐红心：先拔 ♣A 逼亮羊者垫牌，再领小 ♦ 让同伴擒羊', () => {
+    const allHearts = Array.from({ length: 13 }, (_, rank) => getCard(2, rank));
+    const clubA = getCard(0, 12);
+    const diamondTwo = getCard(1, 0);
+    const diamondSignal: Trick = {
+      leader: 'S',
+      plays: [
+        play('S', getCard(1, 3)), // ♦5，第一次领方块，表示仍持 ♦A
+        play('E', getCard(1, 4)),
+        play('N', getCard(1, 6)),
+        play('W', getCard(1, 7)),
+      ],
+      winner: 'W',
+      points: 0,
+      firstLedSuit: 1,
+      isFirstLed: false,
+    };
+    const clubVoid: Trick = {
+      leader: 'W',
+      plays: [
+        play('W', getCard(0, 6)),
+        play('N', getCard(0, 3)),
+        play('E', getCard(3, 3)), // 东家缺梅花
+        play('S', getCard(3, 4)), // 南家也缺梅花
+      ],
+      winner: 'W',
+      points: 0,
+      firstLedSuit: 0,
+      isFirstLed: false,
+    };
+    const obs = observation({
+      self: 'N',
+      partner: 'S',
+      team: 'A',
+      opponentTeam: 'B',
+      ownHand: [clubA, diamondTwo],
+      ownOriginalHand: [
+        clubA,
+        diamondTwo,
+        getCard(0, 3),
+        getCard(1, 6),
+      ],
+      legalCards: [clubA, diamondTwo],
+      handSizes: { N: 2, E: 2, S: 2, W: 2 },
+      collected: { N: [...allHearts], E: [], S: [], W: [PIG] },
+      litCards: [SHEEP],
+      litBy: { [SHEEP]: 'E' },
+      trickHistory: [diamondSignal, clubVoid],
+      currentTrick: {
+        leader: 'N',
+        plays: [],
+        leadSuit: null,
+        isFirstLed: false,
+        isLastToPlay: false,
+      },
+      deal: { index: 1, leader: 'N', openingDeal: false },
+    });
+    const { knowledge, threat } = threatFor(obs);
+
+    // 先领 ♦2 会让同伴提前交掉 ♦A，东家的羊反而留在手里白落；
+    // 先拔 ♣A 才能逼东家把另一张 ♦ 垫掉（或直接把羊送给我们）。
+    expect(scoreCandidate(clubA, obs, knowledge, threat)).toBeGreaterThan(
+      scoreCandidate(diamondTwo, obs, knowledge, threat),
+    );
+    expect(choosePlay(obs)).toBe(clubA);
+  });
 });
 
 describe('领出：本副首墩黑桃试探', () => {
@@ -1461,6 +1582,201 @@ describe('领出：常规中间张与亮牌优先', () => {
     expect(getSuit(chosen)).toBe(3);
     expect(getRank(chosen)).toBeGreaterThanOrEqual(11);
     expect(recommendPlay(obs).reasons.join('；')).toContain('跑猪圈');
+  });
+
+  function pigPenFollowObservation(
+    spadeRanks: number[],
+    partnerCard: number,
+    opponentCard: number,
+  ): PlayObservation {
+    const spades = spadeRanks.map((rank) => getCard(3, rank));
+    const fillers = [
+      getCard(2, 0),
+      getCard(1, 0),
+      getCard(1, 1),
+      getCard(1, 2),
+      getCard(1, 3),
+      getCard(1, 5),
+      getCard(1, 11),
+      getCard(0, 0),
+      getCard(0, 1),
+      getCard(2, 1),
+    ];
+    const ownHand = [...spades, ...fillers.slice(0, 10 - spades.length)];
+    const history: Trick[] = [
+      {
+        leader: 'W',
+        plays: [
+          play('W', getCard(0, 12)),
+          play('S', getCard(0, 7)),
+          play('E', getCard(0, 5)),
+          play('N', getCard(0, 8)),
+        ],
+        winner: 'W',
+        points: 0,
+        firstLedSuit: 0,
+        isFirstLed: true,
+      },
+      {
+        leader: 'W',
+        plays: [
+          play('W', getCard(0, 10)),
+          play('S', getCard(0, 6)),
+          play('E', getCard(3, 1)),
+          play('N', getCard(0, 9)),
+        ],
+        winner: 'W',
+        points: 0,
+        firstLedSuit: 0,
+        isFirstLed: false,
+      },
+      {
+        leader: 'W',
+        plays: [
+          play('W', getCard(2, 7)),
+          play('S', getCard(2, 8)),
+          play('E', getCard(2, 5)),
+          play('N', getCard(3, 0)),
+        ],
+        winner: 'W',
+        points: 0,
+        firstLedSuit: 2,
+        isFirstLed: false,
+      },
+    ];
+    return observation({
+      self: 'W',
+      partner: 'E',
+      team: 'B',
+      opponentTeam: 'A',
+      ownHand,
+      ownOriginalHand: [...ownHand],
+      legalCards: [...spades],
+      handSizes: { S: 10, E: 10, N: 10, W: 10 },
+      collected: {
+        S: [],
+        E: [],
+        N: [],
+        W: history.flatMap((trick) => trick.plays.map((item) => item.card)),
+      },
+      litCards: [PIG, SHEEP, HEART_A, TRANSFORMER],
+      litBy: { [PIG]: 'S', [SHEEP]: 'S', [HEART_A]: 'E', [TRANSFORMER]: 'N' },
+      autoLitCards: [TRANSFORMER],
+      trickHistory: history,
+      currentTrick: {
+        leader: 'S',
+        plays: [
+          play('S', getCard(3, 8)),
+          play('E', partnerCard),
+          play('N', opponentCard),
+        ],
+        leadSuit: 3,
+        isFirstLed: false,
+        isLastToPlay: false,
+      },
+      deal: { index: 3, leader: 'W', openingDeal: false },
+    });
+  }
+
+  it('敌方亮猪且自己只有两张黑桃时，第一轮黑桃跟牌跑猪圈', () => {
+    const spadeKing = getCard(3, 11);
+    const obs = pigPenFollowObservation([11, 4], getCard(3, 9), getCard(3, 5));
+    const { knowledge, threat } = threatFor(obs);
+
+    expect(scoreCandidate(spadeKing, obs, knowledge, threat)).toBeGreaterThan(
+      scoreCandidate(getCard(3, 4), obs, knowledge, threat),
+    );
+    expect(choosePlay(obs)).toBe(spadeKing);
+    expect(recommendPlay(obs).reasons.join('；')).toContain('跑掉猪圈');
+  });
+
+  it('敌方亮猪且自己三张黑桃时，即使对手赢着本墩也要跑猪圈', () => {
+    const spadeKing = getCard(3, 11);
+    const obs = pigPenFollowObservation([11, 7, 4], getCard(3, 2), getCard(3, 9));
+    const { knowledge, threat } = threatFor(obs);
+
+    // 不依赖“搭档当前领先”：对手赢着黑桃墩时，留着 ♠K 一样会被迫收猪。
+    expect(choosePlay(obs)).toBe(spadeKing);
+    expect(recommendPlay(obs).reasons.join('；')).toContain('跑掉猪圈');
+  });
+
+  it('敌方亮猪且自己四张黑桃时，默认仍跑猪圈', () => {
+    const spadeKing = getCard(3, 11);
+    const obs = pigPenFollowObservation([11, 7, 5, 3], getCard(3, 9), getCard(3, 4));
+    const { knowledge, threat } = threatFor(obs);
+
+    expect(scoreCandidate(spadeKing, obs, knowledge, threat)).toBeGreaterThan(
+      scoreCandidate(getCard(3, 5), obs, knowledge, threat),
+    );
+    expect(choosePlay(obs)).toBe(spadeKing);
+  });
+
+  it('敌方亮猪但自己有五张黑桃时，保留 ♠K 控局，不急着跑猪圈', () => {
+    const spadeKing = getCard(3, 11);
+    const obs = pigPenFollowObservation(
+      [11, 9, 7, 5, 3],
+      getCard(3, 12),
+      getCard(3, 4),
+    );
+    const chosen = choosePlay(obs);
+
+    expect(chosen).not.toBe(spadeKing);
+    expect(getSuit(chosen)).toBe(3);
+    expect(getRank(chosen)).toBeLessThan(11);
+  });
+
+  it('敌方亮猪且自己四张黑桃时，领出仍默认跑猪圈', () => {
+    const spadeKing = getCard(3, 11);
+    const ownHand = [
+      spadeKing,
+      getCard(3, 9),
+      getCard(3, 5),
+      getCard(3, 3),
+      getCard(2, 0),
+      getCard(2, 1),
+      getCard(1, 0),
+      getCard(1, 1),
+      getCard(0, 0),
+      getCard(0, 1),
+    ];
+    const obs = observation({
+      ownHand,
+      ownOriginalHand: [...ownHand],
+      legalCards: [...ownHand],
+      handSizes: { S: 10, E: 10, N: 10, W: 10 },
+      litCards: [PIG],
+      litBy: { [PIG]: 'W' },
+      deal: { index: 3, leader: 'S', openingDeal: false },
+    });
+
+    expect(choosePlay(obs)).toBe(spadeKing);
+  });
+
+  it('敌方亮猪且自己五张黑桃时，领出保留 ♠K 控局', () => {
+    const spadeKing = getCard(3, 11);
+    const ownHand = [
+      spadeKing,
+      getCard(3, 9),
+      getCard(3, 7),
+      getCard(3, 5),
+      getCard(3, 3),
+      getCard(2, 0),
+      getCard(2, 1),
+      getCard(1, 0),
+      getCard(1, 1),
+      getCard(0, 0),
+    ];
+    const obs = observation({
+      ownHand,
+      ownOriginalHand: [...ownHand],
+      legalCards: [...ownHand],
+      handSizes: { S: 10, E: 10, N: 10, W: 10 },
+      litCards: [PIG],
+      litBy: { [PIG]: 'W' },
+      deal: { index: 3, leader: 'S', openingDeal: false },
+    });
+
+    expect(choosePlay(obs)).not.toBe(spadeKing);
   });
 
   it('敌方亮变时，优先领大于 ♣10 的梅花把变压器逼出来', () => {
@@ -2724,8 +3040,8 @@ describe('领出：破敌全红时也不能把猪垫进我方收牌区', () => {
   });
 });
 
-describe('全红概率随收牌进度动态上升', () => {
-  it('已收一圈红桃且手中只剩 ♥A 时，全红概率显著上升并切换到全红模式', () => {
+describe('全红概率的进度与容量约束', () => {
+  it('已收一圈红桃但手中只剩 ♥A 时，剩余红桃超过单张红桃可收上限，不虚报全红', () => {
     const collectedHearts = [0, 1, 2, 3, 4, 7].map((rank) => getCard(2, rank));
     const obs = observation({
       ownHand: [getCard(2, 12), getCard(0, 0), getCard(1, 0), getCard(3, 0)],
@@ -2734,11 +3050,12 @@ describe('全红概率随收牌进度动态上升', () => {
     });
 
     const { threat } = threatFor(obs);
-    // 初始 ♥A + ♥9 时全红概率很低；收下一圈红桃后只剩 ♥A，
-    // 边际乘积仍接近 0，但进度 + 高红桃控制应把概率抬到全红模式阈值以上。
-    expect(threat.seat.S.pAllRed).toBeGreaterThan(0.3);
-    expect(threat.modes).toContain('own-allred');
-    expect(threat.modes).not.toContain('heart-a-disposal');
+    // 已收 6 张红桃、手里只剩 ♥A：外面还有 6 张红桃，而一张红桃最多只能
+    // 在一墩里收下另外三家的 3 张。剩余红桃 > 3 × 手中红桃数，全红不可能。
+    // 不能因为“收牌进度高 + 有 ♥A”就虚报全红，否则 ♥A 会被误当成控制张。
+    expect(threat.seat.S.pAllRed).toBe(0);
+    expect(threat.modes).not.toContain('own-allred');
+    expect(threat.modes).toContain('heart-a-disposal');
   });
 
   it('已收红桃但手中没有高红桃控制时，不因收牌进度虚报全红', () => {
@@ -2858,6 +3175,187 @@ describe('♥A 处置与满贯概率基础', () => {
   });
 });
 
+describe('滞留大牌：♥A + 大红桃', () => {
+  it('R3-D1：持 ♥A Q 6 跟红桃时，用 ♥Q 抢下领出权而不是跟 ♥6', () => {
+    // 北家首墩 ♠3、次墩 ♣6 已打出，第三墩西家领 ♥8、南家 ♥5、东家 ♥T。
+    // 北家若跟 ♥6，东家以 ♥T 收下 -40，北家仍留 ♥A Q，之后会被迫用大红桃
+    // 吃进整圈红桃甚至猪；若用 ♥Q 抢下领出权，北家可改走梅花让同伴上手，
+    // 再借同伴的黑桃墩把 ♥A 垫掉。
+    const clubTwo = getCard(0, 0);
+    const clubAce = getCard(0, 12);
+    const diamondThree = getCard(1, 1);
+    const diamondFive = getCard(1, 3);
+    const diamondSix = getCard(1, 4);
+    const diamondSeven = getCard(1, 5);
+    const diamondEight = getCard(1, 6);
+    const diamondQueen = getCard(1, 10);
+    const heartSix = getCard(2, 4);
+    const heartQueen = getCard(2, 10);
+    const heartAce = getCard(2, 12);
+
+    const ownHand = [
+      clubTwo,
+      clubAce,
+      diamondThree,
+      diamondFive,
+      diamondSix,
+      diamondSeven,
+      diamondEight,
+      diamondQueen,
+      heartSix,
+      heartQueen,
+      heartAce,
+    ];
+
+    const obs = observation({
+      self: 'N',
+      partner: 'S',
+      team: 'A',
+      opponentTeam: 'B',
+      ownHand,
+      ownOriginalHand: [...ownHand],
+      legalCards: [heartSix, heartQueen, heartAce],
+      handSizes: { S: 10, E: 10, N: 11, W: 10 },
+      currentTrick: {
+        leader: 'W',
+        plays: [
+          play('W', getCard(2, 6)),
+          play('S', getCard(2, 3)),
+          play('E', getCard(2, 8)),
+        ],
+        leadSuit: 2,
+        isFirstLed: true,
+        isLastToPlay: true,
+      },
+      trickHistory: [
+        {
+          leader: 'N',
+          plays: [
+            play('N', getCard(3, 1)),
+            play('W', getCard(3, 11)),
+            play('S', getCard(3, 8)),
+            play('E', getCard(3, 4)),
+          ],
+          winner: 'W',
+          points: 0,
+          firstLedSuit: 3,
+          isFirstLed: true,
+        },
+        {
+          leader: 'W',
+          plays: [
+            play('W', getCard(0, 8)),
+            play('S', getCard(0, 6)),
+            play('E', getCard(0, 5)),
+            play('N', getCard(0, 4)),
+          ],
+          winner: 'W',
+          points: 0,
+          firstLedSuit: 0,
+          isFirstLed: true,
+        },
+      ],
+      collected: { S: [], E: [], N: [], W: [] },
+      round: {
+        number: 3,
+        isExtra: false,
+        smallScores: { A: 0, B: 0 },
+        dealsPlayed: 0,
+        dealLimit: 20,
+        lastPigCollector: null,
+      },
+      match: { format: 5, totalPigHeads: { A: 0, B: 2 }, rounds: [] },
+      deal: { index: 1, leader: 'N', openingDeal: true },
+    });
+
+    const { knowledge, threat } = threatFor(obs);
+    expect(threat.seat.N.pAllRed).toBeLessThan(0.2);
+    expect(threat.modes).not.toContain('heart-a-disposal');
+    expect(choosePlay(obs)).toBe(heartQueen);
+    expect(scoreCandidate(heartQueen, obs, knowledge, threat)).toBeGreaterThan(
+      scoreCandidate(heartSix, obs, knowledge, threat),
+    );
+
+    // 用 ♥Q 赢下第 3 墩后，北家应领 ♣2 让同伴上手，再借同伴的赢墩垫掉 ♥A；
+    // 直接兑现 ♥A 会再收进一圈红桃，把刚抢回来的主动权又变成负分。
+    const thirdTrick: Trick = {
+      leader: 'W',
+      plays: [
+        play('W', getCard(2, 6)),
+        play('S', getCard(2, 3)),
+        play('E', getCard(2, 8)),
+        play('N', heartQueen),
+      ],
+      winner: 'N',
+      points: -40,
+      firstLedSuit: 2,
+      isFirstLed: true,
+    };
+    const remainingHand = ownHand.filter((card) => card !== heartQueen);
+    const followUp = observation({
+      ...obs,
+      ownHand: remainingHand,
+      legalCards: remainingHand,
+      handSizes: { S: 10, E: 10, N: 10, W: 10 },
+      currentTrick: {
+        leader: 'N',
+        plays: [],
+        leadSuit: null,
+        isFirstLed: false,
+        isLastToPlay: false,
+      },
+      trickHistory: [...obs.trickHistory, thirdTrick],
+      collected: {
+        ...obs.collected,
+        N: [getCard(2, 6), getCard(2, 3), getCard(2, 8), heartQueen],
+      },
+    });
+    expect(choosePlay(followUp)).toBe(clubTwo);
+    expect(getSuit(choosePlay(followUp))).not.toBe(2);
+
+    // 同伴用 ♣K 接走 ♣2 后继续领黑桃；北家已无黑桃，应把 ♥A 垫到这一墩上，
+    // 而不是继续留在手里，等着之后被迫用 ♥A 收进一圈红桃。
+    const fourthTrick: Trick = {
+      leader: 'N',
+      plays: [
+        play('N', clubTwo),
+        play('W', getCard(0, 1)),
+        play('S', getCard(0, 11)),
+        play('E', getCard(0, 2)),
+      ],
+      winner: 'S',
+      points: 0,
+      firstLedSuit: 0,
+      isFirstLed: true,
+    };
+    const afterDumpLead = remainingHand.filter((card) => card !== clubTwo);
+    const dumpObs = observation({
+      ...followUp,
+      ownHand: afterDumpLead,
+      legalCards: afterDumpLead,
+      handSizes: { S: 9, E: 9, N: 9, W: 9 },
+      currentTrick: {
+        leader: 'S',
+        plays: [
+          play('S', getCard(3, 3)),
+          play('W', getCard(3, 5)),
+          play('E', getCard(3, 6)),
+        ],
+        leadSuit: 3,
+        isFirstLed: true,
+        isLastToPlay: true,
+      },
+      trickHistory: [...followUp.trickHistory, fourthTrick],
+      collected: {
+        ...followUp.collected,
+        S: [clubTwo, getCard(0, 1), getCard(0, 11), getCard(0, 2)],
+      },
+      firstLedSuitStatus: { 0: 'LED', 1: 'NOT_LED', 2: 'LED', 3: 'LED' },
+    });
+    expect(choosePlay(dumpObs)).toBe(heartAce);
+  });
+});
+
 describe('全红保护与破红：红桃去向', () => {
   const partnerHearts = [0, 1, 2, 3].map((rank) => getCard(2, rank));
   const enemyHearts = [0, 1, 2, 3, 4, 5, 6, 7].map((rank) => getCard(2, rank));
@@ -2910,6 +3408,51 @@ describe('全红保护与破红：红桃去向', () => {
     });
 
     expect(choosePlay(obs)).toBe(heartAce);
+  });
+
+  it('同伴已收一圈红桃且赢着红桃墩时，不用 ♥K 盖过同伴的 ♥J', () => {
+    const heartJack = getCard(2, 9);
+    const heartKing = getCard(2, 11);
+    const heartTen = getCard(2, 8);
+    const heartSeven = getCard(2, 5);
+    const spadeJack = getCard(3, 9);
+
+    // 南家（同伴）已收一圈红桃，当前用 ♥J 领跑；北家手里有 ♥K/♥10/♥7。
+    // 威胁模型的 pAllRed 会因为北家握着 ♥K 而算成 0，但北家完全可以把
+    // 小牌喂给南家。此时用 ♥K 盖过同伴会直接破坏南家的全红。
+    const obs = observation({
+      self: 'N',
+      partner: 'S',
+      ownHand: [heartKing, heartTen, heartSeven],
+      legalCards: [heartKing, heartTen, heartSeven],
+      handSizes: { S: 6, E: 6, N: 3, W: 7 },
+      collected: { S: partnerHearts, E: [], N: [], W: [] },
+      litCards: [HEART_A, TRANSFORMER, PIG, SHEEP],
+      litBy: {
+        [HEART_A]: 'S',
+        [TRANSFORMER]: 'S',
+        [PIG]: 'S',
+        [SHEEP]: 'W',
+      },
+      currentTrick: {
+        leader: 'S',
+        plays: [play('S', heartJack), play('E', spadeJack)],
+        leadSuit: 2,
+        isFirstLed: false,
+        isLastToPlay: false,
+      },
+    });
+
+    const chosen = choosePlay(obs);
+    expect(chosen).not.toBe(heartKing);
+    expect([heartTen, heartSeven]).toContain(chosen);
+
+    const recommendation = recommendPlay(obs);
+    expect(recommendation.principalConcern).toBe('partner-allred');
+    expect(recommendation.reasons.join(' ')).not.toContain('保护已拿到变压器的同伴');
+    expect(recommendation.reasons.join(' ')).not.toContain('避免把红桃/猪送进搭档的收牌区');
+    expect(recommendation.inference).toContain('配合同伴收全红');
+    expect(recommendation.inference).not.toContain('负分放大');
   });
 
   it('同伴全红未被破时，不主动领出 ♥A', () => {
@@ -3275,6 +3818,7 @@ describe('破敌全红的代价门槛', () => {
   function factorFor(
     ownSmall: number,
     oppOverrides: { pPositive1000?: number; pGrandSlamAny?: number; maxGrandSlamProgress?: number } = {},
+    extra: { negativeRiskValue?: number; transformerLitBy?: Position } = {},
   ): number {
     const obs = observation({
       round: {
@@ -3285,6 +3829,8 @@ describe('破敌全红的代价门槛', () => {
         dealLimit: 20,
         lastPigCollector: null,
       },
+      litCards: extra.transformerLitBy ? [TRANSFORMER] : [],
+      litBy: extra.transformerLitBy ? { [TRANSFORMER]: extra.transformerLitBy } : {},
     });
     const { knowledge, threat } = threatFor(obs);
     const hopelessOpp = {
@@ -3296,6 +3842,11 @@ describe('破敌全红的代价门槛', () => {
     return breakAllRedValueFactor(obs, knowledge, {
       ...threat,
       opp: { ...hopelessOpp, ...oppOverrides },
+      remaining: {
+        ...threat.remaining,
+        negativeRiskValue:
+          extra.negativeRiskValue ?? threat.remaining.negativeRiskValue,
+      },
     });
   }
 
@@ -3314,6 +3865,20 @@ describe('破敌全红的代价门槛', () => {
 
   it('己方尚未接近 -1000 时，破红价值不受影响', () => {
     expect(factorFor(-600)).toBe(1);
+  });
+
+  it('破红本身会把己方推过 -1000、而敌方又无 +1000/满贯路线时，容忍敌方收齐', () => {
+    expect(factorFor(-500, {}, { negativeRiskValue: 600 })).toBeCloseTo(0.2, 5);
+  });
+
+  it('敌方同伴亮变压器时，破红负分被放大 4 倍，不再保留主动破红溢价', () => {
+    expect(
+      factorFor(-500, {}, { negativeRiskValue: 600, transformerLitBy: 'E' }),
+    ).toBe(0);
+  });
+
+  it('破红风险仍不足以越过 -1000 时，不提前放弃破红', () => {
+    expect(factorFor(-500, {}, { negativeRiskValue: 200 })).toBe(1);
   });
 
   it('己方接近 -1000 且敌方无 +1000 路线时，不主动领 ♥A 破红；敌方仍可 +1000 时保留破红', () => {
@@ -3906,6 +4471,65 @@ describe('队内约定信号与卖牌结构', () => {
       },
     });
     expect(choosePlay(obs)).toBe(SHEEP);
+  });
+});
+
+describe('领出：连张荣誉牌先大后小', () => {
+  it('持 ♦KQ 时先领 ♦K，不先领 ♦Q 否认 ♦K', () => {
+    const diamondK = getCard(1, 11);
+    const diamondQ = getCard(1, 10);
+    const ownHand = [
+      diamondK,
+      diamondQ,
+      getCard(1, 2),
+      getCard(1, 3),
+      getCard(0, 1),
+      getCard(0, 2),
+      getCard(0, 3),
+      getCard(3, 0),
+      getCard(3, 1),
+      getCard(3, 2),
+      getCard(3, 3),
+      getCard(2, 0),
+    ];
+    const prior: Trick = {
+      leader: 'N',
+      plays: [
+        play('N', getCard(0, 0)),
+        play('E', getCard(0, 5)),
+        play('S', getCard(0, 6)),
+        play('W', getCard(0, 7)),
+      ],
+      winner: 'W',
+      points: 0,
+      firstLedSuit: 0,
+      isFirstLed: false,
+    };
+    const obs = observation({
+      self: 'N',
+      partner: 'S',
+      team: 'A',
+      opponentTeam: 'B',
+      ownHand,
+      ownOriginalHand: [...ownHand, getCard(0, 0)],
+      legalCards: [...ownHand],
+      handSizes: { N: 12, E: 12, S: 12, W: 12 },
+      trickHistory: [prior],
+      currentTrick: {
+        leader: 'N',
+        plays: [],
+        leadSuit: null,
+        isFirstLed: false,
+        isLastToPlay: false,
+      },
+      deal: { index: 1, leader: 'N', openingDeal: false },
+    });
+    const { knowledge, threat } = threatFor(obs);
+
+    expect(scoreCandidate(diamondK, obs, knowledge, threat)).toBeGreaterThan(
+      scoreCandidate(diamondQ, obs, knowledge, threat),
+    );
+    expect(choosePlay(obs)).toBe(diamondK);
   });
 });
 

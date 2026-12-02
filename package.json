@@ -6,6 +6,8 @@
   "description": "中式拱猪 · 对家双人队赛（2v2）",
   "scripts": {
     "dev": "vite",
+    "dev:online": "node scripts/dev-online.mjs",
+    "server": "vite-node server/index.ts",
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "typecheck": "vue-tsc --noEmit",
@@ -20,10 +22,12 @@
   "dependencies": {
     "element-plus": "^2.8.0",
     "pinia": "^2.2.0",
-    "vue": "^3.5.0"
+    "vue": "^3.5.0",
+    "ws": "^8.23.1"
   },
   "devDependencies": {
     "@types/node": "^24.19.2",
+    "@types/ws": "^8.18.2",
     "@vitejs/plugin-vue": "^5.2.0",
     "@vue/test-utils": "^2.4.6",
     "happy-dom": "^15.11.0",

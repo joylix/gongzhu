@@ -350,6 +350,13 @@ function buildContradictions(input: ContradictionInput): Contradiction[] {
 
   const selfSeat = threat.seat[obs.self];
   const partnerSeat = threat.seat[obs.partner];
+  // 搭档已收一圈以上红桃且其他家尚未收红桃时，按“正在冲全红”处理。
+  // 这时红桃对搭档是正分材料，不能再把“收变后负分放大”当成主要矛盾。
+  const partnerCollectingAllRed =
+    partnerSeat.confirmed.hearts >= 4 &&
+    !ALL_POSITIONS.some(
+      (pos) => pos !== obs.partner && threat.seat[pos].confirmed.hearts > 0,
+    );
 
   const maxOppSlam = maxSeatValue(oppSeats, (pos) => threat.seat[pos].pGrandSlam);
   const maxOppAllRed = maxSeatValue(oppSeats, (pos) => threat.seat[pos].pAllRed);
@@ -388,7 +395,11 @@ function buildContradictions(input: ContradictionInput): Contradiction[] {
   const partnerAllRedProb = partnerSeat.pAllRed;
   const partnerProgress = partnerSeat.confirmed.hearts / 13;
   const cooperateSeverity = clamp01(
-    Math.max(partnerSlamProb * 1.05, partnerAllRedProb * 0.9, partnerProgress * 0.7),
+    Math.max(
+      partnerSlamProb * 1.05,
+      partnerAllRedProb * 0.9,
+      partnerProgress * (partnerCollectingAllRed ? 1.1 : 0.7),
+    ) + (partnerCollectingAllRed ? 0.25 : 0),
   );
   const cooperate: Contradiction = {
     key: 'cooperate-partner-slam',
@@ -409,7 +420,9 @@ function buildContradictions(input: ContradictionInput): Contradiction[] {
 
   const ownPigRisk = selfSeat.pPig;
   const ownHeartARisk = selfSeat.pHeartA;
-  const partnerTransformerRisk = partnerSeat.pTransformerNegative;
+  const partnerTransformerRisk = partnerCollectingAllRed
+    ? 0
+    : partnerSeat.pTransformerNegative;
   const throwIn = threat.remaining.highRiskEndgame ? 0.25 : 0;
   const disposeSeverity = clamp01(
     Math.max(
@@ -448,8 +461,10 @@ function buildContradictions(input: ContradictionInput): Contradiction[] {
   };
 
   const partnerSubtotal = partnerSeat.subtotalEstimate;
-  const partnerTrap = partnerSeat.pTransformerTrap;
-  const partnerNegative = partnerSeat.pTransformerNegative;
+  const partnerTrap = partnerCollectingAllRed ? 0 : partnerSeat.pTransformerTrap;
+  const partnerNegative = partnerCollectingAllRed
+    ? 0
+    : partnerSeat.pTransformerNegative;
   const protectSeverity = clamp01(
     Math.max(partnerNegative, partnerTrap * 0.8) * (1 - partnerSeat.pAllRed * 0.5),
   );
@@ -531,12 +546,17 @@ function buildContradictions(input: ContradictionInput): Contradiction[] {
   };
 
   const partnerNegativeScore =
-    partnerSubtotal < 0 ? clamp01(-partnerSubtotal / 400) : 0;
+    partnerCollectingAllRed || partnerSubtotal >= 0
+      ? 0
+      : clamp01(-partnerSubtotal / 400);
   const partnerTransformerKnown =
     partnerSeat.confirmed.transformer ||
     knowledge.knownHolders.get(TRANSFORMER) === obs.partner ||
     partnerSeat.pTransformer >= 0.45;
-  const noCollectHope = partnerSeat.pAllRed < 0.2 && partnerSeat.pGrandSlam < 0.15;
+  const noCollectHope =
+    !partnerCollectingAllRed &&
+    partnerSeat.pAllRed < 0.2 &&
+    partnerSeat.pGrandSlam < 0.15;
   const avoidSeverity = clamp01(
     partnerNegativeScore * 0.7 +
       (partnerTransformerKnown && noCollectHope ? 0.3 : 0) +

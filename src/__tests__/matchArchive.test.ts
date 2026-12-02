@@ -9,6 +9,7 @@ import {
   exportMatchArchiveJson,
   parseMatchArchive,
   regenerateDerived,
+  sliceMatchArchive,
 } from '../core/matchArchive';
 import { MATCH_ARCHIVE_SCHEMA, MATCH_ARCHIVE_VERSION } from '../models/archive';
 
@@ -323,6 +324,156 @@ describe('match archive raw/derived separation', () => {
         }
       }
     }
+  });
+});
+
+describe('match archive subset export', () => {
+  function buildMultiRound() {
+    const round1Deal1 = makeRecord(201, 1, 1, { A: 0, B: 0 });
+    const round1Deal2 = makeRecord(202, 2, 1, { ...round1Deal1.score!.teamScores });
+    const round2Deal1 = makeRecord(203, 1, 2, { A: 0, B: 0 });
+    const round2Deal2 = makeRecord(204, 2, 2, { ...round2Deal1.score!.teamScores });
+    return [round1Deal1, round1Deal2, round2Deal1, round2Deal2];
+  }
+
+  function buildFullArchive() {
+    return buildMatchArchive({
+      deals: buildMultiRound(),
+      format: 5,
+      seed: 888,
+      config: DEFAULT_CONFIG,
+      rounds: [],
+      match: {
+        totalPigHeads: { A: 0, B: 0 },
+        winner: null,
+        reason: '',
+        finished: false,
+      },
+      includeDerived: true,
+      capture: 'analysis',
+    });
+  }
+
+  it('slices the current deal and only derives that deal', () => {
+    const archive = buildFullArchive();
+    const sliced = sliceMatchArchive(archive, { scope: 'current-deal' });
+    expect(sliced.raw.deals).toHaveLength(1);
+    expect(sliced.raw.deals[0].id).toBe('R2-D2');
+    expect(sliced.raw.rounds).toHaveLength(1);
+    expect(sliced.raw.rounds[0].number).toBe(2);
+    expect(sliced.raw.rounds[0].dealIds).toEqual(['R2-D2']);
+    expect(sliced.raw.match.dealCount).toBe(1);
+    expect(sliced.raw.match.roundCount).toBe(1);
+    expect(sliced.raw.integrity.playCount).toBe(52);
+    expect(sliced.selection?.scope).toBe('current-deal');
+    expect(sliced.selection?.label).toContain('第 2 局第 2 副');
+    expect(sliced.derived?.deals).toHaveLength(1);
+    expect(sliced.derived?.deals[0].decisions).toHaveLength(52);
+    expect(sliced.derived?.summary.decisionCount).toBe(52);
+  });
+
+  it('slices a whole round, a specific round/deal and all deals', () => {
+    const archive = buildFullArchive();
+
+    const round = sliceMatchArchive(archive, { scope: 'current-round' });
+    expect(round.raw.deals.map((deal) => deal.id)).toEqual(['R2-D1', 'R2-D2']);
+    expect(round.derived?.deals).toHaveLength(2);
+    expect(round.selection?.roundNumbers).toEqual([2]);
+
+    const specific = sliceMatchArchive(archive, {
+      scope: 'specific-deal',
+      roundNumber: 1,
+      dealIndex: 2,
+    });
+    expect(specific.raw.deals.map((deal) => deal.id)).toEqual(['R1-D2']);
+    expect(specific.derived?.deals).toHaveLength(1);
+    expect(specific.selection?.roundNumbers).toEqual([1]);
+
+    const specificRound = sliceMatchArchive(archive, {
+      scope: 'specific-round',
+      roundNumber: 1,
+    });
+    expect(specificRound.raw.deals.map((deal) => deal.id)).toEqual(['R1-D1', 'R1-D2']);
+    expect(specificRound.derived?.deals).toHaveLength(2);
+    expect(specificRound.selection?.label).toContain('第 1 局');
+
+    const all = sliceMatchArchive(archive, { scope: 'all' });
+    expect(all.raw.deals).toHaveLength(4);
+    expect(all.derived?.deals).toHaveLength(4);
+    expect(all.selection).toBeUndefined();
+  });
+
+  it('drops derived data for raw-only export and rebuilds only the selected deals', () => {
+    const archive = buildFullArchive();
+
+    const rawOnly = sliceMatchArchive(archive, {
+      scope: 'specific-deal',
+      roundNumber: 1,
+      dealIndex: 1,
+      includeDerived: false,
+    });
+    expect(rawOnly.derived).toBeUndefined();
+    expect(rawOnly.source.derivedModel).toBeNull();
+    expect(rawOnly.raw.deals).toHaveLength(1);
+
+    const rawArchive = buildMatchArchive({
+      deals: buildMultiRound(),
+      format: 5,
+      seed: 888,
+      config: DEFAULT_CONFIG,
+      rounds: [],
+      match: {
+        totalPigHeads: { A: 0, B: 0 },
+        winner: null,
+        reason: '',
+        finished: false,
+      },
+      includeDerived: false,
+    });
+    const rebuilt = sliceMatchArchive(rawArchive, {
+      scope: 'specific-deal',
+      roundNumber: 2,
+      dealIndex: 1,
+      includeDerived: true,
+      deriveOptions: { capture: 'analysis' },
+    });
+    expect(rebuilt.derived?.deals).toHaveLength(1);
+    expect(rebuilt.derived?.deals[0].dealId).toBe('R2-D1');
+    expect(rebuilt.derived?.deals[0].decisions).toHaveLength(52);
+    expect(rebuilt.derived?.summary.decisionCount).toBe(52);
+  });
+
+  it('can build a scoped archive directly without deriving the whole match', () => {
+    const archive = buildMatchArchive({
+      deals: buildMultiRound(),
+      format: 5,
+      seed: 888,
+      config: DEFAULT_CONFIG,
+      rounds: [],
+      match: {
+        totalPigHeads: { A: 0, B: 0 },
+        winner: null,
+        reason: '',
+        finished: false,
+      },
+      includeDerived: true,
+      capture: 'analysis',
+      scope: 'current-deal',
+    });
+    expect(archive.raw.deals.map((deal) => deal.id)).toEqual(['R2-D2']);
+    expect(archive.derived?.deals).toHaveLength(1);
+    expect(archive.selection?.scope).toBe('current-deal');
+  });
+
+  it('rejects an empty specific selection', () => {
+    const archive = buildFullArchive();
+    expect(() =>
+      sliceMatchArchive(archive, {
+        scope: 'specific-deal',
+        roundNumber: 99,
+        dealIndex: 1,
+      }),
+    ).toThrow(/没有第 99 局/);
   });
 });
 

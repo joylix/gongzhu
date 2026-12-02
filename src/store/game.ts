@@ -76,14 +76,23 @@ import {
   exportMatchArchiveJson as serializeMatchArchive,
   parseMatchArchive,
   regenerateDerived,
+  sliceMatchArchive,
   type DeriveMatchArchiveOptions,
 } from '../core/matchArchive';
 import type {
   ArchiveCaptureLevel,
   ArchiveDecisionSample,
+  ArchiveScope,
   MatchArchive,
 } from '../models/archive';
 import { cancelCountdownSpeech, isFinalCountdown, speakCountdown } from '../core/countdown';
+import type {
+  ClientMessage,
+  GameView,
+  RoomView,
+  SeatKind,
+  SeatView,
+} from '../network/protocol';
 import {
   adviseLights,
   advisePlays,
@@ -251,6 +260,41 @@ export const useGameStore = defineStore('gongzhu', () => {
   const humanSeats = ref<Record<Position, boolean>>({ S: true, E: false, N: false, W: false });
   let eventSeq = 0;
 
+  /* ------------------------------------------------------------------ *
+   * 联机状态
+   * ------------------------------------------------------------------ */
+
+  /** 本地操作者所在的服务器座位；单机模式固定为南家。 */
+  const mySeat = ref<Position>('S');
+  const networkMode = ref(false);
+  const networkRoomId = ref<string | null>(null);
+  const networkIsOwner = ref(false);
+  const networkSeats = ref<Record<Position, SeatView | null>>({
+    S: null,
+    E: null,
+    N: null,
+    W: null,
+  });
+  const networkSeatKinds = ref<Record<Position, SeatKind>>({
+    S: 'ai',
+    E: 'ai',
+    N: 'ai',
+    W: 'ai',
+  });
+  const networkCanAct = ref(false);
+  const networkLegalCards = ref<number[]>([]);
+  const networkDeadline = ref<number | null>(null);
+  const networkHandSizes = ref<Record<Position, number>>({ S: 0, E: 0, N: 0, W: 0 });
+  const networkUserId = ref<string | null>(null);
+  const networkSeated = ref(false);
+  let networkSend: ((message: ClientMessage) => boolean) | null = null;
+  let networkActionSeq = 0;
+
+  function nextActionId(): string {
+    networkActionSeq += 1;
+    return `a${Date.now().toString(36)}-${networkActionSeq}`;
+  }
+
   /** 记录审计事件；亮牌提交时只记录提交状态，揭晓后才可写入具体牌种。 */
   function logEvent(
     type: GameEventType,
@@ -396,17 +440,28 @@ export const useGameStore = defineStore('gongzhu', () => {
    * 计算属性
    * ------------------------------------------------------------------ */
 
-  const isAiSeat = (pos: Position): boolean => pos !== 'S' || autoPilot.value;
+  const isAiSeat = (pos: Position): boolean => {
+    if (networkMode.value) {
+      const seat = networkSeats.value[pos];
+      // 断线真人由服务端临时托管，展示上按 AI 处理。
+      return !seat || seat.kind !== 'human' || !seat.connected;
+    }
+    return pos !== mySeat.value || autoPilot.value;
+  };
 
-  /** 该座位当前是否由真人操作（南家托管时视为 AI）。 */
+  /** 该座位当前是否由真人操作（本机托管时视为 AI）。 */
   function isHumanSeat(pos: Position): boolean {
-    if (pos === 'S' && autoPilot.value) return false;
+    if (networkMode.value) {
+      const seat = networkSeats.value[pos];
+      return !!seat && seat.kind === 'human' && seat.connected;
+    }
+    if (pos === mySeat.value && autoPilot.value) return false;
     return humanSeats.value[pos];
   }
 
   /** 敌方座位中是否有真人；任意敌方为真人时不支持悔牌。 */
   const enemyHasHuman = computed(() =>
-    ALL_POSITIONS.some((pos) => teamOf(pos) !== teamOf('S') && isHumanSeat(pos)),
+    ALL_POSITIONS.some((pos) => teamOf(pos) !== teamOf(mySeat.value) && isHumanSeat(pos)),
   );
 
   /** 当前可回退的步数：每次南家主动出牌算一步，必要时再加“回到本副开始”一步。 */
@@ -418,26 +473,41 @@ export const useGameStore = defineStore('gongzhu', () => {
     return humanUndoStack.value.length + (canRewindToDealStart ? 1 : 0);
   });
 
-  const humanSubmittedLight = computed(() => deal.value?.submitted.S ?? false);
-  const canHumanPlay = computed(
-    () =>
+  const humanSubmittedLight = computed(
+    () => deal.value?.submitted[mySeat.value] ?? false,
+  );
+  const canHumanPlay = computed(() => {
+    if (networkMode.value) {
+      return phase.value === 'playing' && !settling.value && networkCanAct.value;
+    }
+    return (
       phase.value === 'playing' &&
       !settling.value &&
       !!deal.value &&
-      deal.value.nextPlayer === 'S' &&
-      !isAiSeat('S'),
-  );
+      deal.value.nextPlayer === mySeat.value &&
+      !isAiSeat(mySeat.value)
+    );
+  });
 
   const legalCards = computed<number[]>(() => {
+    if (networkMode.value) return networkCanAct.value ? networkLegalCards.value : [];
     if (phase.value !== 'playing' || settling.value || !deal.value) return [];
     return legalCardsFor(deal.value.nextPlayer);
   });
 
-  const isHumanTurn = computed(
-    () => phase.value === 'playing' && !settling.value && deal.value?.nextPlayer === 'S' && !isAiSeat('S'),
-  );
+  const isHumanTurn = computed(() => {
+    if (networkMode.value) {
+      return phase.value === 'playing' && !settling.value && networkCanAct.value;
+    }
+    return (
+      phase.value === 'playing' &&
+      !settling.value &&
+      deal.value?.nextPlayer === mySeat.value &&
+      !isAiSeat(mySeat.value)
+    );
+  });
 
-  /** 亮牌读秒：只在南家仍需提交且剩余时间进入最后读秒区间时显示 */
+  /** 亮牌读秒：只在本人仍需提交且剩余时间进入最后读秒区间时显示 */
   const lightCountdownVisible = computed(() => {
     const current = deal.value;
     return (
@@ -445,9 +515,9 @@ export const useGameStore = defineStore('gongzhu', () => {
       config.lightSeconds > 0 &&
       isFinalCountdown(lightCountdown.value) &&
       !!current &&
-      !current.submitted.S &&
-      !isAiSeat('S') &&
-      current.hands.S.some((card) => isKeyCard(card))
+      !current.submitted[mySeat.value] &&
+      !isAiSeat(mySeat.value) &&
+      current.hands[mySeat.value].some((card) => isKeyCard(card))
     );
   });
 
@@ -511,20 +581,20 @@ export const useGameStore = defineStore('gongzhu', () => {
     savePersonalLibrary(personalLibrary.value);
   }
 
-  /** 南家真人亮牌的个人范例建议；其他座位或托管时不参与。 */
+  /** 本人亮牌的个人范例建议；其他座位或托管时不参与。 */
   function personalLightAdviceFor(
     pos: Position,
     ruleCards: number[],
   ): ReturnType<typeof adviseLights> {
-    if (pos !== 'S' || isAiSeat('S')) return null;
+    if (pos !== mySeat.value || isAiSeat(mySeat.value)) return null;
     const current = deal.value;
     if (!current) return null;
-    const score = scoreSituationFor(teamOf('S'));
+    const score = scoreSituationFor(teamOf(mySeat.value));
     if (!score) return null;
     return adviseLights(
       {
-        ownerSeat: 'S',
-        hand: current.hands.S,
+        ownerSeat: mySeat.value,
+        hand: current.hands[mySeat.value],
         score,
         ruleRecommended: ruleCards,
         ruleVersion: getActiveLightRule().meta.version,
@@ -534,15 +604,15 @@ export const useGameStore = defineStore('gongzhu', () => {
     );
   }
 
-  /** 南家真人出牌的个人范例建议；其他座位或托管时不参与。 */
+  /** 本人出牌的个人范例建议；其他座位或托管时不参与。 */
   function personalPlayAdviceFor(
     observation: PlayObservation,
   ): ReturnType<typeof advisePlays> {
-    if (observation.self !== 'S' || isAiSeat('S')) return null;
-    const score = scoreSituationFor(teamOf('S'));
+    if (observation.self !== mySeat.value || isAiSeat(mySeat.value)) return null;
+    const score = scoreSituationFor(teamOf(mySeat.value));
     if (!score) return null;
     return advisePlays(
-      { ownerSeat: 'S', observation, score },
+      { ownerSeat: mySeat.value, observation, score },
       personalLibrary.value.plays,
       personalLibrary.value.settings,
     );
@@ -556,22 +626,29 @@ export const useGameStore = defineStore('gongzhu', () => {
     const current = deal.value;
     if (!current) return [];
     const ruleCards = ruleLightsFor(pos);
-    if (pos !== 'S' || isAiSeat('S')) return ruleCards;
+    if (pos !== mySeat.value || isAiSeat(mySeat.value)) return ruleCards;
     const advice = personalLightAdviceFor(pos, ruleCards);
     if (!advice) return ruleCards;
     return blendLightRecommendation(
       ruleCards,
       advice,
-      current.hands.S,
+      current.hands[mySeat.value],
       personalLibrary.value.settings.lightInfluence,
     );
   }
 
-  /** 管理员热更新规则后，立即刷新南家尚未提交的推荐亮牌。 */
+  /** 管理员热更新规则后，立即刷新本人尚未提交的推荐亮牌。 */
   function refreshHumanLightRecommendation(): void {
     const current = deal.value;
-    if (!current || phase.value !== 'lighting' || current.submitted.S || isAiSeat('S')) return;
-    humanLightSelection.value = recommendLightsFor('S');
+    if (
+      !current ||
+      phase.value !== 'lighting' ||
+      current.submitted[mySeat.value] ||
+      isAiSeat(mySeat.value)
+    ) {
+      return;
+    }
+    humanLightSelection.value = recommendLightsFor(mySeat.value);
   }
 
   /** 发牌动画中每个座位已经收到的牌数 */
@@ -585,6 +662,11 @@ export const useGameStore = defineStore('gongzhu', () => {
   function visibleHand(pos: Position): number[] {
     const current = deal.value;
     if (!current) return [];
+    if (networkMode.value && pos !== mySeat.value) {
+      // 联机模式下其他座位的手牌不下发，只按手牌数量生成牌背占位。
+      const size = networkHandSizes.value[pos] ?? 0;
+      return Array.from({ length: size }, (_, index) => -1 - index);
+    }
     if (phase.value === 'dealing') return current.hands[pos].slice(0, dealtCount(pos));
     return current.hands[pos];
   }
@@ -687,7 +769,8 @@ export const useGameStore = defineStore('gongzhu', () => {
       return;
     }
     const next: Partial<Record<Position, SeatInsight>> = {};
-    for (const pos of ALL_POSITIONS) {
+    const positions: Position[] = networkMode.value ? [mySeat.value] : ALL_POSITIONS;
+    for (const pos of positions) {
       const insight = seatInsightFor(pos);
       if (insight) next[pos] = insight;
     }
@@ -696,7 +779,7 @@ export const useGameStore = defineStore('gongzhu', () => {
     if (recordSnapshot) {
       const at = new Date().toISOString();
       const snapshots: SeatInsightSnapshot[] = [];
-      for (const pos of ALL_POSITIONS) {
+      for (const pos of positions) {
         const insight = next[pos];
         if (!insight) continue;
         snapshots.push({
@@ -763,7 +846,7 @@ export const useGameStore = defineStore('gongzhu', () => {
   const deepSearch = computed<SearchPlayResult | null>(() => {
     const state = deepSearchState.value;
     if (!state || !isHumanTurn.value) return null;
-    return state.key === deepSearchDecisionKey('S', legalCards.value) ? state.result : null;
+    return state.key === deepSearchDecisionKey(mySeat.value, legalCards.value) ? state.result : null;
   });
 
   /**
@@ -782,14 +865,14 @@ export const useGameStore = defineStore('gongzhu', () => {
     // 让 Vue 先渲染 loading，再执行同步搜索。
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
     try {
-      const observation = playObservationFor('S', legal);
+      const observation = playObservationFor(mySeat.value, legal);
       const result = searchBestPlay(observation, {
         worlds: 6,
         candidateLimit: 5,
         salt,
       });
       deepSearchState.value = {
-        key: deepSearchDecisionKey('S', legal),
+        key: deepSearchDecisionKey(mySeat.value, legal),
         result,
       };
       return result;
@@ -807,11 +890,11 @@ export const useGameStore = defineStore('gongzhu', () => {
     message.value = `深度推演建议出 ${cardLabel(result.best)}（仅辅助，可自由选择）`;
   }
 
-  /** 南家视角的牌情分析（UI 展示用）。 */
+  /** 本人视角的牌情分析（UI 展示用）。 */
   const situationInsight = computed<SeatInsight | null>(() => {
     insightRevision.value;
     if (!deal.value) return null;
-    return seatInsightFor('S');
+    return seatInsightFor(mySeat.value);
   });
 
   /** 纯规则亮牌推荐。 */
@@ -920,7 +1003,7 @@ export const useGameStore = defineStore('gongzhu', () => {
       if (config.lightSeconds <= 0) return '不限时';
       return lightCountdownVisible.value ? `${lightCountdown.value}s` : '—';
     }
-    if (phase.value === 'playing' && !isAiSeat(deal.value?.nextPlayer ?? 'S')) {
+    if (phase.value === 'playing' && !isAiSeat(deal.value?.nextPlayer ?? mySeat.value)) {
       if (config.playSeconds <= 0) return '不限时';
       return playCountdownVisible.value ? `${countdown.value}s` : '—';
     }
@@ -939,12 +1022,12 @@ export const useGameStore = defineStore('gongzhu', () => {
   const playRecommendation = computed<PlayRecommendation | null>(() => {
     const current = deal.value;
     if (!current || phase.value !== 'playing' || settling.value) return null;
-    if (current.nextPlayer !== 'S' || isAiSeat('S')) return null;
+    if (current.nextPlayer !== mySeat.value || isAiSeat(mySeat.value)) return null;
     const legal = legalCards.value;
     if (legal.length === 0) return null;
     const preferred =
       hintCard.value !== null && legal.includes(hintCard.value) ? hintCard.value : undefined;
-    return recommendPlayForHuman(playObservationFor('S', legal), preferred);
+    return recommendPlayForHuman(playObservationFor(mySeat.value, legal), preferred);
   });
 
   /** 界面用闪烁箭头指向的推荐牌。 */
@@ -1051,7 +1134,9 @@ export const useGameStore = defineStore('gongzhu', () => {
     auditInfo.value = audit;
 
     const leader: Position =
-      round.dealsPlayed === 0 ? findCardHolder(hands, SPADE_3) : (round.lastPigCollector ?? 'S');
+      round.dealsPlayed === 0
+        ? findCardHolder(hands, SPADE_3)
+        : (round.lastPigCollector ?? mySeat.value);
     const openingDeal = round.dealsPlayed === 0;
 
     deal.value = {
@@ -1124,7 +1209,9 @@ export const useGameStore = defineStore('gongzhu', () => {
     lightCountdown.value = config.lightSeconds;
 
     // 系统推荐：按当前激活的亮牌规则把推荐亮出的关键牌弹起，玩家可点击收回或改选
-    humanLightSelection.value = isAiSeat('S') ? [] : recommendLightsFor('S');
+    humanLightSelection.value = isAiSeat(mySeat.value)
+      ? []
+      : recommendLightsFor(mySeat.value);
     message.value =
       humanLightSelection.value.length > 0
         ? `亮牌阶段：已推荐亮出 ${humanLightSelection.value.length} 张，可点击调整后亮牌${
@@ -1152,32 +1239,32 @@ export const useGameStore = defineStore('gongzhu', () => {
     scheduleAiLightSubmissions();
 
     // 手中没有可亮的牌：自动跳过亮牌提交，界面上不再出现“提交亮牌”按钮
-    if (!current.hands.S.some((card) => isKeyCard(card))) {
-      submitLight('S', [], { source: 'auto-unique' });
+    if (!current.hands[mySeat.value].some((card) => isKeyCard(card))) {
+      submitLight(mySeat.value, [], { source: 'auto-unique' });
       message.value = '手中没有可亮的牌，已自动跳过亮牌';
     } else {
       announceLightCountdown();
     }
   }
 
-  /** 亮牌最后读秒：只在南家仍需提交时语音播报 */
+  /** 亮牌最后读秒：只在本人仍需提交时语音播报 */
   function announceLightCountdown(): void {
     const current = deal.value;
     if (!current || phase.value !== 'lighting') return;
-    if (current.submitted.S || isAiSeat('S')) return;
-    if (!current.hands.S.some((card) => isKeyCard(card))) return;
+    if (current.submitted[mySeat.value] || isAiSeat(mySeat.value)) return;
+    if (!current.hands[mySeat.value].some((card) => isKeyCard(card))) return;
     speakCountdown(lightCountdown.value);
   }
 
   /**
-   * 亮牌读秒结束：把南家当前选择（可能为空）作为最终提交。
-   * 若南家已提交或由 AI 托管，则不做任何事。
+   * 亮牌读秒结束：把本人当前选择（可能为空）作为最终提交。
+   * 若本人已提交或由 AI 托管，则不做任何事。
    */
   function autoSubmitHumanLightOnTimeout(): void {
     const current = deal.value;
     if (!current || phase.value !== 'lighting') return;
-    if (current.submitted.S || isAiSeat('S')) return;
-    submitLight('S', [...humanLightSelection.value], { source: 'timeout' });
+    if (current.submitted[mySeat.value] || isAiSeat(mySeat.value)) return;
+    submitLight(mySeat.value, [...humanLightSelection.value], { source: 'timeout' });
   }
 
   function scheduleAiLightSubmissions(): void {
@@ -1197,8 +1284,8 @@ export const useGameStore = defineStore('gongzhu', () => {
 
   function toggleHumanLight(card: number): void {
     const current = deal.value;
-    if (!current || phase.value !== 'lighting' || current.submitted.S) return;
-    if (!isKeyCard(card) || !current.hands.S.includes(card)) return;
+    if (!current || phase.value !== 'lighting' || current.submitted[mySeat.value]) return;
+    if (!isKeyCard(card) || !current.hands[mySeat.value].includes(card)) return;
     const index = humanLightSelection.value.indexOf(card);
     if (index >= 0) humanLightSelection.value.splice(index, 1);
     else humanLightSelection.value.push(card);
@@ -1206,7 +1293,17 @@ export const useGameStore = defineStore('gongzhu', () => {
 
   function submitHumanLight(cards?: number[]): void {
     if (phase.value !== 'lighting') return;
-    submitLight('S', cards ?? [...humanLightSelection.value]);
+    if (networkMode.value) {
+      const current = deal.value;
+      if (!current || current.submitted[mySeat.value]) return;
+      networkSend?.({
+        type: 'submit_light',
+        cards: cards ?? [...humanLightSelection.value],
+        actionId: nextActionId(),
+      });
+      return;
+    }
+    submitLight(mySeat.value, cards ?? [...humanLightSelection.value]);
   }
 
   function submitLight(
@@ -1222,7 +1319,7 @@ export const useGameStore = defineStore('gongzhu', () => {
 
     current.submissions[pos] = unique;
     current.submitted[pos] = true;
-    if (pos === 'S') message.value = '已提交亮牌，等待其他玩家…';
+    if (pos === mySeat.value) message.value = '已提交亮牌，等待其他玩家…';
     // 全部提交前不记录具体牌种，也不记录“亮/不亮”，避免事件记录提前泄露。
     logEvent('PLAYER_LIGHT_SUBMITTED', `${seatName(pos)}提交亮牌：已提交`, {
       position: pos,
@@ -1344,7 +1441,7 @@ export const useGameStore = defineStore('gongzhu', () => {
   const earlyConclusionText = computed(() => {
     const conclusion = earlyConclusion.value;
     if (!conclusion) return '';
-    const recipient = deal.value?.nextPlayer ?? deal.value?.leader ?? 'S';
+    const recipient = deal.value?.nextPlayer ?? deal.value?.leader ?? mySeat.value;
     return `${conclusionMessage(conclusion, recipient)}：按 0.5 秒/张自动出牌，直到本副 13 墩全部完成`;
   });
 
@@ -1485,7 +1582,7 @@ export const useGameStore = defineStore('gongzhu', () => {
     clearSingleCardTimer();
     const current = deal.value;
     if (
-      pos !== 'S' ||
+      pos !== mySeat.value ||
       isAiSeat(pos) ||
       !current ||
       phase.value !== 'playing' ||
@@ -1544,15 +1641,21 @@ export const useGameStore = defineStore('gongzhu', () => {
   }
 
   function humanPlay(card: number): boolean {
+    if (networkMode.value) {
+      if (!networkCanAct.value || !networkLegalCards.value.includes(card)) return false;
+      hintCard.value = null;
+      networkSend?.({ type: 'play_card', card, actionId: nextActionId() });
+      return true;
+    }
     if (!canHumanPlay.value) return false;
     const current = deal.value;
     if (!current) return false;
-    if (!legalCardsFor('S').includes(card)) {
+    if (!legalCardsFor(mySeat.value).includes(card)) {
       message.value = '该牌不合法：有领出花色必须跟牌，受首轮限制的亮牌也不能出';
       return false;
     }
     hintCard.value = null;
-    return applyPlay('S', card, {});
+    return applyPlay(mySeat.value, card, {});
   }
 
   /** 只保留前 3 个候选；若首选牌因同分裁决不在前三，用首选替换末位。 */
@@ -1594,9 +1697,16 @@ export const useGameStore = defineStore('gongzhu', () => {
     const index = current.hands[pos].indexOf(card);
     if (index < 0) return false;
 
-    // 南家真人主动出牌：保存悔牌快照。快速收尾、超时、唯一合法牌自动出、
+    // 本人真人主动出牌：保存悔牌快照。快速收尾、超时、唯一合法牌自动出、
     // 托管 AI 都不算操作者的主动选择。
-    if (pos === 'S' && !isAiSeat('S') && !meta.auto && !meta.single && !meta.ai && !meta.fast) {
+    if (
+      pos === mySeat.value &&
+      !isAiSeat(mySeat.value) &&
+      !meta.auto &&
+      !meta.single &&
+      !meta.ai &&
+      !meta.fast
+    ) {
       if (!humanPlayedThisDeal.value) {
         humanPlayedThisDeal.value = true;
         humanFirstPlayHadPriorPlays.value =
@@ -1633,7 +1743,7 @@ export const useGameStore = defineStore('gongzhu', () => {
         : meta.fast
           ? 'fast-finish'
           : meta.ai
-            ? pos === 'S' && autoPilot.value
+            ? pos === mySeat.value && autoPilot.value
               ? 'hosted'
               : 'ai'
             : 'human';
@@ -1942,6 +2052,10 @@ export const useGameStore = defineStore('gongzhu', () => {
   /** 本副结算弹窗点击“下一副 / 进入下一局” */
   function advanceAfterDeal(): void {
     if (phase.value !== 'scoring') return;
+    if (networkMode.value) {
+      networkSend?.({ type: 'advance' });
+      return;
+    }
     if (round.result) {
       finalizeRound();
       if (match.finished) {
@@ -2032,7 +2146,12 @@ export const useGameStore = defineStore('gongzhu', () => {
   watch(
     () => lightRuleRuntime.config,
     () => {
-      if (phase.value === 'lighting' && deal.value && !deal.value.submitted.S && !isAiSeat('S')) {
+      if (
+        phase.value === 'lighting' &&
+        deal.value &&
+        !deal.value.submitted[mySeat.value] &&
+        !isAiSeat(mySeat.value)
+      ) {
         refreshHumanLightRecommendation();
       }
     },
@@ -2061,8 +2180,8 @@ export const useGameStore = defineStore('gongzhu', () => {
       lightAiTimers = [];
       scheduleAiLightSubmissions();
       const current = deal.value;
-      if (value && current && !current.submitted.S) {
-        submitLight('S', recommendLightsFor('S'), { auto: true });
+      if (value && current && !current.submitted[mySeat.value]) {
+        submitLight(mySeat.value, recommendLightsFor(mySeat.value), { auto: true });
       }
     }
     if (phase.value === 'playing') {
@@ -2077,9 +2196,9 @@ export const useGameStore = defineStore('gongzhu', () => {
   function requestHint(): void {
     const current = deal.value;
     if (!current || !isHumanTurn.value) return;
-    const legal = legalCardsFor('S');
+    const legal = legalCardsFor(mySeat.value);
     if (legal.length === 0) return;
-    hintCard.value = recommendPlayForHuman(playObservationFor('S', legal)).card;
+    hintCard.value = recommendPlayForHuman(playObservationFor(mySeat.value, legal)).card;
   }
 
   function clearHint(): void {
@@ -2162,7 +2281,7 @@ export const useGameStore = defineStore('gongzhu', () => {
           restored.currentTrick.plays.length > 0 ? '进行中' : '南家出牌前'
         }${remaining > 0 ? `；还可回退 ${remaining} 步` : '；已回到本副最初状态'}`
       : '已悔牌';
-    logEvent('HUMAN_UNDO', message.value, { position: 'S' });
+    logEvent('HUMAN_UNDO', message.value, { position: mySeat.value });
 
     if (phase.value === 'playing') {
       startPlayCountdown();
@@ -2363,6 +2482,10 @@ export const useGameStore = defineStore('gongzhu', () => {
     lastCardsThreshold?: number;
     probabilityTemperature?: number;
     pretty?: boolean;
+    /** 导出范围：当前这副 / 当前整局 / 指定局·副 / 全部局。 */
+    scope?: ArchiveScope;
+    roundNumber?: number;
+    dealIndex?: number;
   }
 
   /** 由当前对局生成牌例归档；raw 始终来自实际发生的发牌、亮牌、出牌与结算。 */
@@ -2403,12 +2526,37 @@ export const useGameStore = defineStore('gongzhu', () => {
       capture: options.capture ?? 'analysis',
       lastCardsThreshold: options.lastCardsThreshold,
       probabilityTemperature: options.probabilityTemperature,
+      scope: options.scope ?? 'all',
+      roundNumber: options.roundNumber,
+      dealIndex: options.dealIndex,
     });
   }
 
   /** 导出归档 JSON；默认包含 derived，便于直接复盘。 */
   function exportMatchArchiveJson(options: ArchiveExportOptions = {}): string {
     const archive = exportMatchArchive(options);
+    return serializeMatchArchive(archive, {
+      includeDerived: options.includeDerived ?? true,
+      pretty: options.pretty ?? true,
+    });
+  }
+
+  /** 对已有归档（例如导入的牌谱）按范围切片后导出；不改变导入状态。 */
+  function exportArchiveJson(
+    source: MatchArchive,
+    options: ArchiveExportOptions = {},
+  ): string {
+    const archive = sliceMatchArchive(source, {
+      scope: options.scope ?? 'all',
+      roundNumber: options.roundNumber,
+      dealIndex: options.dealIndex,
+      includeDerived: options.includeDerived,
+      deriveOptions: {
+        capture: options.capture ?? 'analysis',
+        lastCardsThreshold: options.lastCardsThreshold,
+        probabilityTemperature: options.probabilityTemperature,
+      },
+    });
     return serializeMatchArchive(archive, {
       includeDerived: options.includeDerived ?? true,
       pretty: options.pretty ?? true,
@@ -2463,6 +2611,148 @@ export const useGameStore = defineStore('gongzhu', () => {
     importedArchiveMessage.value = '';
   }
 
+  /* ------------------------------------------------------------------ *
+   * 联机适配
+   * ------------------------------------------------------------------ */
+
+  let networkCountdownTimer: ReturnType<typeof setInterval> | null = null;
+
+  function syncNetworkCountdown(): void {
+    if (!networkMode.value || !networkDeadline.value) {
+      countdown.value = 0;
+      lightCountdown.value = 0;
+      return;
+    }
+    const remaining = Math.max(
+      0,
+      Math.ceil((networkDeadline.value - Date.now()) / 1000),
+    );
+    if (phase.value === 'lighting') lightCountdown.value = remaining;
+    else countdown.value = remaining;
+  }
+
+  function attachNetworkSender(sender: (message: ClientMessage) => boolean): void {
+    networkSend = sender;
+  }
+
+  /** 进入联机模式：停止所有本地计时器与本地 AI 调度，改为完全由服务端快照驱动。 */
+  function enterNetworkMode(): void {
+    clearAllTimers();
+    networkMode.value = true;
+    autoPilot.value = false;
+    hintCard.value = null;
+    humanLightSelection.value = [];
+    resetUndoHistory();
+    if (networkCountdownTimer === null) {
+      networkCountdownTimer = setInterval(syncNetworkCountdown, 250);
+    }
+  }
+
+  function exitNetworkMode(): void {
+    if (networkCountdownTimer !== null) clearInterval(networkCountdownTimer);
+    networkCountdownTimer = null;
+    networkMode.value = false;
+    networkRoomId.value = null;
+    networkIsOwner.value = false;
+    networkCanAct.value = false;
+    networkLegalCards.value = [];
+    networkDeadline.value = null;
+    networkSeats.value = { S: null, E: null, N: null, W: null };
+    networkSeatKinds.value = { S: 'ai', E: 'ai', N: 'ai', W: 'ai' };
+    networkHandSizes.value = { S: 0, E: 0, N: 0, W: 0 };
+    networkUserId.value = null;
+    networkSeated.value = false;
+    mySeat.value = 'S';
+    countdown.value = 0;
+    lightCountdown.value = 0;
+  }
+
+  function applySeatKinds(seats: Record<Position, SeatView | null>): void {
+    networkSeats.value = seats;
+    const kinds = { ...networkSeatKinds.value };
+    for (const pos of ALL_POSITIONS) {
+      kinds[pos] = seats[pos]?.kind ?? 'ai';
+    }
+    networkSeatKinds.value = kinds;
+  }
+
+  function applyNetworkRoom(room: RoomView): void {
+    networkMode.value = true;
+    networkRoomId.value = room.id;
+    networkUserId.value = room.yourUserId;
+    networkIsOwner.value = room.ownerId === room.yourUserId;
+    networkSeated.value = room.yourSeat !== null;
+    if (room.yourSeat) mySeat.value = room.yourSeat;
+    applySeatKinds(room.seats);
+    if (room.phase === 'lobby') {
+      phase.value = 'idle';
+      deal.value = null;
+      networkCanAct.value = false;
+      networkLegalCards.value = [];
+      networkDeadline.value = null;
+      message.value = '等待房主开始对局…';
+    }
+  }
+
+  function applyNetworkGame(view: GameView | null): void {
+    if (!view) return;
+    const wasLighting = phase.value === 'lighting';
+    networkMode.value = true;
+    networkSeated.value = view.yourSeat !== null;
+    mySeat.value = view.yourSeat ?? mySeat.value;
+    phase.value = view.phase;
+    Object.assign(config, view.config);
+    Object.assign(match, view.match);
+    Object.assign(round, view.round);
+    deal.value = view.deal ? clonePlain(view.deal) : null;
+    message.value = view.message;
+    settling.value = view.settling;
+    fastPlay.value = view.fastPlay;
+    remainingRevealed.value = view.remainingRevealed;
+    earlyConclusion.value = view.earlyConclusion ? clonePlain(view.earlyConclusion) : null;
+    auditInfo.value = view.auditInfo;
+    events.value = view.events;
+    eventSeq = events.value.reduce((max, event) => Math.max(max, event.seq), 0);
+    dealHistory.value = view.dealHistory;
+    dealProgress.value = view.dealProgress;
+    networkCanAct.value = view.canAct;
+    networkLegalCards.value = view.legalCards;
+    networkDeadline.value = view.deadline;
+    networkHandSizes.value = view.handSizes;
+    applySeatKinds(view.seats);
+    isAiThinking.value = false;
+    syncNetworkCountdown();
+
+    if (view.phase === 'lighting' && view.deal && !view.deal.submitted[mySeat.value]) {
+      const hand = view.deal.hands[mySeat.value];
+      if (!wasLighting) {
+        humanLightSelection.value = isAiSeat(mySeat.value)
+          ? []
+          : recommendLightsFor(mySeat.value);
+      } else {
+        const kept = humanLightSelection.value.filter((card) => hand.includes(card));
+        if (kept.length !== humanLightSelection.value.length) {
+          humanLightSelection.value = kept;
+        }
+      }
+    } else if (view.phase !== 'lighting') {
+      humanLightSelection.value = [];
+    }
+  }
+
+  /** 座位显示名：单机模式沿用“方位+机器人”，联机模式显示玩家名或 AI 标记。 */
+  function seatDisplayName(pos: Position): string {
+    if (!networkMode.value) {
+      return pos === mySeat.value ? `${seatName(pos)}（你）` : `${seatName(pos)}${pos}_机器人`;
+    }
+    const seat = networkSeats.value[pos];
+    if (!seat) return `${seatName(pos)} · 空位`;
+    if (seat.kind === 'ai') return `${seat.name || 'AI'}（AI）`;
+    return seat.userId && seat.userId === networkUserId.value
+      ? `${seat.name}（你）`
+      : seat.name;
+  }
+
   return {
     // state
     phase,
@@ -2496,6 +2786,17 @@ export const useGameStore = defineStore('gongzhu', () => {
     personalLibraryVisible,
     personalLibraryMessage,
     humanSeats,
+    mySeat,
+    networkMode,
+    networkRoomId,
+    networkIsOwner,
+    networkSeats,
+    networkSeatKinds,
+    networkCanAct,
+    networkDeadline,
+    networkHandSizes,
+    networkUserId,
+    networkSeated,
     situationVisible,
     seatInsights,
     insightSnapshots,
@@ -2542,6 +2843,11 @@ export const useGameStore = defineStore('gongzhu', () => {
     submitHumanLight,
     humanPlay,
     advanceAfterDeal,
+    enterNetworkMode,
+    exitNetworkMode,
+    applyNetworkRoom,
+    applyNetworkGame,
+    attachNetworkSender,
     closeDealResult,
     openDealResult,
     openRecord,
@@ -2569,6 +2875,7 @@ export const useGameStore = defineStore('gongzhu', () => {
     exportLightRuleJson,
     exportMatchArchive,
     exportMatchArchiveJson,
+    exportArchiveJson,
     importMatchArchive,
     regenerateImportedArchive,
     exportArchiveSamples,
@@ -2577,6 +2884,7 @@ export const useGameStore = defineStore('gongzhu', () => {
     // helpers
     isAiSeat,
     isHumanSeat,
+    seatDisplayName,
     visibleHand,
     sortedHand,
     legalCardsFor,

@@ -631,26 +631,57 @@ function buildSeatThreat(
       product *= probs ? probs[pos] : 0;
     }
 
-    // 已收红桃越多、剩余高红桃控制越强，全红概率越高。
-    // 边际乘积在“收下一圈红桃、手中仅剩 ♥A”时会低估到接近 0，
-    // 这里用进度 × 控制力给出一个下限，同时仍保留硬事实（其他家已收红桃为 0）。
+    // 本家红桃牌型先验：逐张边际概率在“HAKQJx / HAKQxx”这类牌型上会严重
+    // 低估，因为它们没有考虑“其他三家红桃出完后，本家的小红桃可以 uncontested
+    // 收掉”。牌型枚举在信息干净时能给出上限，但它假设对手总能避开垫红桃；
+    // 当自己副牌控制极强、能连续逼对手垫牌时，仍可能靠旁门赢墩收齐全红。
+    const shape =
+      pos === knowledge.self &&
+      !otherCollectedHearts &&
+      knowledge.tricksPlayed <= 3
+        ? estimateSelfAllRedFromKnowledge(knowledge)
+        : null;
+    if (shape) allRedShape = shape;
+
+    // 兜底下限：已收红桃越多、剩余高红桃控制越强，概率越高。
+    // 但本家必须先满足“每张手牌红桃最多收三张外部红桃”的必要条件；
+    // 不满足时，只有副牌控制极强（能逼对手在旁门垫红桃）才保留这条路线。
+    const ownHeartCount = knowledge.ownHand.filter(
+      (card) => getSuit(card) === 2,
+    ).length;
+    const outsideHearts = pendingHearts.length - ownHeartCount;
+    const sideControl =
+      pos === knowledge.self ? sideSuitGrandSlamFactor(pos, knowledge) : 1;
+    // sideSuitGrandSlamFactor 上限为 1.35；≥1.25 约等于至少两张硬 A 级副牌
+    // 控制，才可能靠连续赢墩逼对手在旁门垫出红桃。
+    const forcedDiscardRoute = pos === knowledge.self && sideControl >= 1.25;
+    const capacityFeasible =
+      pos !== knowledge.self ||
+      outsideHearts <= 3 * ownHeartCount ||
+      forcedDiscardRoute;
     const progress = confirmed.hearts / 13;
     const control = heartControlStrength(pos, knowledge, pendingHearts);
-    if (progress >= 0.3 && control >= 0.45 && knowledge.handSizes[pos] > 0) {
-      const controlFloor = progress * (0.15 + 0.85 * control);
-      product = Math.max(product, controlFloor);
+    let controlFloor = 0;
+    if (
+      capacityFeasible &&
+      progress >= 0.3 &&
+      control >= 0.45 &&
+      knowledge.handSizes[pos] > 0
+    ) {
+      controlFloor = progress * (0.15 + 0.85 * control);
     }
-    pAllRed = clamp(product, 0, 0.995);
-  }
 
-  // 本家红桃牌型先验：逐张边际概率在“HAKQJx / HAKQxx”这类牌型上会严重
-  // 低估，因为它们没有考虑“其他三家红桃出完后，本家的小红桃可以 uncontested
-  // 收掉”。只在本家且信息干净时启用；其他家仍用逐牌估计。
-  if (pos === knowledge.self && !otherCollectedHearts && knowledge.tricksPlayed <= 3) {
-    const shape = estimateSelfAllRedFromKnowledge(knowledge);
-    if (shape) {
-      allRedShape = shape;
-      pAllRed = clamp(Math.max(pAllRed, shape.probability), 0, 0.995);
+    // 牌型枚举已经判定“按红桃单花色最优博弈不可能全红”，且又不具备
+    // 靠副牌逼垫红桃的路线时，不能再用进度下限把概率抬起来；否则
+    // “已收一圈、手里只剩 ♥A”会被误判成还有全红，♥A 也会被当成控制张。
+    if (shape && shape.probability === 0 && !forcedDiscardRoute) {
+      pAllRed = 0;
+    } else {
+      pAllRed = clamp(
+        Math.max(product, shape?.probability ?? 0, controlFloor),
+        0,
+        0.995,
+      );
     }
   }
 

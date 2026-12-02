@@ -52,6 +52,32 @@ export const MATCH_ARCHIVE_FEATURE_VERSION = 'archive-features-v2';
 /** 归档采集级别：core 只保留原始数据，analysis 增加当前座位视图，full 再增加四家视图。 */
 export type ArchiveCaptureLevel = 'core' | 'analysis' | 'full';
 
+/**
+ * 导出内容层级。
+ * - raw：只导出实际发生的发牌、亮牌、出牌、收牌与结算；
+ * - full：raw + derived（概率、推荐理由、意图、信号理解等）。
+ */
+export type ArchiveContentLevel = 'raw' | 'full';
+
+/**
+ * 导出范围。`current-deal` / `current-round` 以归档中最后一副/最后一局为“当前”。
+ * 指定范围时用 `roundNumber` + `dealIndex` 精确定位。
+ */
+export type ArchiveScope =
+  | 'all'
+  | 'current-deal'
+  | 'current-round'
+  | 'specific-deal'
+  | 'specific-round';
+
+/** 子集导出时写入归档，便于下游确认这份文件只包含哪一部分。 */
+export interface ArchiveSelectionInfo {
+  scope: ArchiveScope;
+  roundNumbers: number[];
+  dealIds: string[];
+  label: string;
+}
+
 export interface RelativeScore {
   /** 原始小分，例如 -850。 */
   raw: number;
@@ -552,6 +578,8 @@ export interface MatchArchive {
   derived?: DerivedMatchArchive;
   /** 可选：原始事件流，用于审计。默认不写入，避免归档过大。 */
   events?: GameEvent[];
+  /** 可选：当导出的是子集时记录范围；整盘导出时省略。 */
+  selection?: ArchiveSelectionInfo;
 }
 
 /** 训练/分析用的扁平化决策样本。 */

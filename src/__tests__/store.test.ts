@@ -764,6 +764,16 @@ describe('store 端到端流程', () => {
     expect(regenerated.ok).toBe(true);
     expect(store.importedArchive?.derived?.deals[0].decisions.length).toBeGreaterThan(0);
 
+    const scopedJson = store.exportArchiveJson(store.importedArchive!, {
+      includeDerived: true,
+      scope: 'current-deal',
+    });
+    const scoped = JSON.parse(scopedJson);
+    expect(scoped.raw.deals).toHaveLength(1);
+    expect(scoped.selection?.scope).toBe('current-deal');
+    expect(scoped.derived?.deals).toHaveLength(1);
+    expect(scoped.derived?.summary.decisionCount).toBeGreaterThan(0);
+
     const samples = store.exportArchiveSamples();
     expect(samples.length).toBe(
       store.importedArchive!.derived!.deals[0].decisions.length,

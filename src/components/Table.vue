@@ -37,6 +37,26 @@ const isPlaying = computed(() => store.phase === 'playing');
 const isRevealing = computed(() => store.phase === 'revealing');
 const isDealing = computed(() => store.phase === 'dealing');
 
+/**
+ * 视觉槽位 → 服务器座位。
+ * 单机模式 mySeat='S'，映射为恒等；联机模式始终把本人放在底部，
+ * 其余座位按出牌顺序 S→E→N→W 环绕，队伍标签仍使用服务器真实座位。
+ */
+const visualSeat = computed<Record<Position, Position>>(() => {
+  const order: Position[] = ['S', 'E', 'N', 'W'];
+  const start = Math.max(0, order.indexOf(store.mySeat));
+  return {
+    S: order[start],
+    E: order[(start + 1) % 4],
+    N: order[(start + 2) % 4],
+    W: order[(start + 3) % 4],
+  };
+});
+
+function seatAt(slot: Position): Position {
+  return visualSeat.value[slot];
+}
+
 /** 中央牌堆最多用 10 张牌示意；发牌过程中随剩余牌数缩短叠牌间距，让牌堆高度连续下降。 */
 const DECK_STACK_LAYERS = 10;
 const DECK_CARD_OFFSET_X = 1.5;
@@ -48,7 +68,11 @@ const deckRemainingRatio = computed(() => {
 const deckCardSpreadY = computed(() => DECK_CARD_OFFSET_Y * deckRemainingRatio.value);
 
 /** 手中是否有可亮的牌；没有时系统自动跳过，不再显示提交按钮 */
-const humanCanLight = computed(() => (store.deal?.hands.S ?? []).some((card) => isKeyCard(card)));
+const humanCanLight = computed(
+  () =>
+    (!store.networkMode || store.networkSeated) &&
+    (store.deal?.hands[store.mySeat] ?? []).some((card) => isKeyCard(card)),
+);
 
 /** 只在亮牌阶段需要提交时显示底部操作条；出牌完全通过点击牌完成 */
 const showActionBar = computed(
@@ -134,10 +158,10 @@ function seatAutoLit(pos: Position): number[] {
   return current.autoLitCards.filter((card) => current.litBy[card] === pos);
 }
 
-const northLit = computed(() => visibleLit('N'));
-const eastLit = computed(() => visibleLit('E'));
-const westLit = computed(() => visibleLit('W'));
-const southLit = computed(() => visibleLit('S'));
+const northLit = computed(() => visibleLit(seatAt('N')));
+const eastLit = computed(() => visibleLit(seatAt('E')));
+const westLit = computed(() => visibleLit(seatAt('W')));
+const southLit = computed(() => visibleLit(seatAt('S')));
 
 /** 南家亮牌区：只显示已经提交/揭晓的亮牌；弹出中的选择仍留在手牌里 */
 const southDisplayLit = computed(() => southLit.value);
@@ -184,34 +208,36 @@ function compactLocation(item: {
 <template>
   <div class="table">
     <!-- 北家 -->
-    <div class="seat north" :class="{ active: isActive('N') }">
+    <div class="seat north" :class="{ active: isActive(seatAt('N')) }">
       <div class="seat-profile">
-        <span class="seat-name">北N_机器人</span>
-        <span class="team-chip a">A队</span>
-        <span v-if="isLighting || isDealing" class="seat-status">{{ store.seatStatus('N') }}</span>
+        <span class="seat-name">{{ store.seatDisplayName(seatAt('N')) }}</span>
+        <span class="team-chip" :class="teamOf(seatAt('N')) === 'A' ? 'a' : 'b'">
+          {{ teamShort(teamOf(seatAt('N'))) }}
+        </span>
+        <span v-if="isLighting || isDealing" class="seat-status">{{ store.seatStatus(seatAt('N')) }}</span>
       </div>
       <LitArea
         v-if="northLit.length > 0"
         :cards="northLit"
         :played-cards="playedLit(northLit)"
-        :auto-cards="seatAutoLit('N')"
+        :auto-cards="seatAutoLit(seatAt('N'))"
       />
-      <span v-else-if="isLighting && seatLightHint('N')" class="lit-note">
-        {{ seatLightHint('N') }}
+      <span v-else-if="isLighting && seatLightHint(seatAt('N'))" class="lit-note">
+        {{ seatLightHint(seatAt('N')) }}
       </span>
       <Hand
-        :cards="store.visibleHand('N')"
+        :cards="store.visibleHand(seatAt('N'))"
         position="N"
         :face-down="!store.remainingRevealed"
-        :active="isActive('N')"
+        :active="isActive(seatAt('N'))"
         :clickable="false"
         :lit-cards="store.deal?.litCards ?? []"
-        :show-turn-arrow="showTurnArrow('N')"
-        :play-countdown="store.playCountdownFor('N')"
+        :show-turn-arrow="showTurnArrow(seatAt('N'))"
+        :play-countdown="store.playCountdownFor(seatAt('N'))"
       />
       <CollectedArea
         v-if="isPlaying || store.phase === 'scoring'"
-        :cards="store.collectedCards('N')"
+        :cards="store.collectedCards(seatAt('N'))"
       />
     </div>
 
@@ -278,7 +304,7 @@ function compactLocation(item: {
         @click="store.openSituation()"
       >
         <span class="is-head">
-          <span class="is-title">牌情 · 南家视角</span>
+          <span class="is-title">牌情 · {{ seatName(store.mySeat) }}家视角</span>
           <span class="is-open">详情</span>
         </span>
         <span class="is-keys">
@@ -291,34 +317,36 @@ function compactLocation(item: {
     </aside>
 
     <!-- 西家 -->
-    <div class="seat west" :class="{ active: isActive('W') }">
+    <div class="seat west" :class="{ active: isActive(seatAt('W')) }">
       <div class="seat-profile">
-        <span class="seat-name">西W_机器人</span>
-        <span class="team-chip b">B队</span>
-        <span v-if="isLighting || isDealing" class="seat-status">{{ store.seatStatus('W') }}</span>
+        <span class="seat-name">{{ store.seatDisplayName(seatAt('W')) }}</span>
+        <span class="team-chip" :class="teamOf(seatAt('W')) === 'A' ? 'a' : 'b'">
+          {{ teamShort(teamOf(seatAt('W'))) }}
+        </span>
+        <span v-if="isLighting || isDealing" class="seat-status">{{ store.seatStatus(seatAt('W')) }}</span>
       </div>
       <LitArea
         v-if="westLit.length > 0"
         :cards="westLit"
         :played-cards="playedLit(westLit)"
-        :auto-cards="seatAutoLit('W')"
+        :auto-cards="seatAutoLit(seatAt('W'))"
       />
-      <span v-else-if="isLighting && seatLightHint('W')" class="lit-note">
-        {{ seatLightHint('W') }}
+      <span v-else-if="isLighting && seatLightHint(seatAt('W'))" class="lit-note">
+        {{ seatLightHint(seatAt('W')) }}
       </span>
       <Hand
-        :cards="store.visibleHand('W')"
+        :cards="store.visibleHand(seatAt('W'))"
         position="W"
         :face-down="!store.remainingRevealed"
-        :active="isActive('W')"
+        :active="isActive(seatAt('W'))"
         :clickable="false"
         :lit-cards="store.deal?.litCards ?? []"
-        :show-turn-arrow="showTurnArrow('W')"
-        :play-countdown="store.playCountdownFor('W')"
+        :show-turn-arrow="showTurnArrow(seatAt('W'))"
+        :play-countdown="store.playCountdownFor(seatAt('W'))"
       />
       <CollectedArea
         v-if="isPlaying || store.phase === 'scoring'"
-        :cards="store.collectedCards('W')"
+        :cards="store.collectedCards(seatAt('W'))"
       />
     </div>
 
@@ -358,7 +386,7 @@ function compactLocation(item: {
           <span>{{ store.dealProgress }} / 52</span>
           <div class="progress-track"><i :style="{ width: `${(store.dealProgress / 52) * 100}%` }"></i></div>
         </div>
-        <p class="center-note">洗牌种子 #{{ store.deal?.seed }} · 可复现审计</p>
+        <p class="center-note">洗牌种子 #{{ store.networkMode ? '已隐藏' : store.deal?.seed }} · 可复现审计</p>
       </div>
 
       <!-- 亮牌阶段 -->
@@ -385,7 +413,7 @@ function compactLocation(item: {
             v-for="pos in (['S', 'E', 'N', 'W'] as Position[])"
             :key="`lseat-${pos}`"
             class="light-seat-card"
-            :class="{ done: store.deal?.submitted[pos], me: pos === 'S' }"
+            :class="{ done: store.deal?.submitted[pos], me: pos === store.mySeat }"
           >
             <span class="ls-name">{{ seatName(pos) }}</span>
             <span class="ls-state">{{ store.deal?.submitted[pos] ? '已提交' : (store.isAiSeat(pos) ? '思考中' : '待提交') }}</span>
@@ -426,13 +454,13 @@ function compactLocation(item: {
             v-for="pos in (['S', 'E', 'N', 'W'] as Position[])"
             :key="`slot-${pos}`"
             class="trick-slot"
-            :class="[slotClass(pos), { winner: trickWinner === pos, empty: !playFor(pos) }]"
+            :class="[slotClass(pos), { winner: trickWinner === seatAt(pos), empty: !playFor(seatAt(pos)) }]"
           >
-            <template v-if="playFor(pos)">
-              <PlayingCard :card="playFor(pos)!.card" size="xxl" label-mode="suit-first" />
-              <span class="play-order">{{ trickPlays.findIndex((p) => p.position === pos) + 1 }}</span>
-              <span v-if="playFor(pos)!.auto" class="auto-flag">超时</span>
-              <span v-else-if="playFor(pos)!.single" class="auto-flag single-flag">唯一</span>
+            <template v-if="playFor(seatAt(pos))">
+              <PlayingCard :card="playFor(seatAt(pos))!.card" size="xxl" label-mode="suit-first" />
+              <span class="play-order">{{ trickPlays.findIndex((p) => p.position === seatAt(pos)) + 1 }}</span>
+              <span v-if="playFor(seatAt(pos))!.auto" class="auto-flag">超时</span>
+              <span v-else-if="playFor(seatAt(pos))!.single" class="auto-flag single-flag">唯一</span>
             </template>
           </div>
         </div>
@@ -440,34 +468,36 @@ function compactLocation(item: {
     </div>
 
     <!-- 东家 -->
-    <div class="seat east" :class="{ active: isActive('E') }">
+    <div class="seat east" :class="{ active: isActive(seatAt('E')) }">
       <div class="seat-profile">
-        <span class="seat-name">东E_机器人</span>
-        <span class="team-chip b">B队</span>
-        <span v-if="isLighting || isDealing" class="seat-status">{{ store.seatStatus('E') }}</span>
+        <span class="seat-name">{{ store.seatDisplayName(seatAt('E')) }}</span>
+        <span class="team-chip" :class="teamOf(seatAt('E')) === 'A' ? 'a' : 'b'">
+          {{ teamShort(teamOf(seatAt('E'))) }}
+        </span>
+        <span v-if="isLighting || isDealing" class="seat-status">{{ store.seatStatus(seatAt('E')) }}</span>
       </div>
       <LitArea
         v-if="eastLit.length > 0"
         :cards="eastLit"
         :played-cards="playedLit(eastLit)"
-        :auto-cards="seatAutoLit('E')"
+        :auto-cards="seatAutoLit(seatAt('E'))"
       />
-      <span v-else-if="isLighting && seatLightHint('E')" class="lit-note">
-        {{ seatLightHint('E') }}
+      <span v-else-if="isLighting && seatLightHint(seatAt('E'))" class="lit-note">
+        {{ seatLightHint(seatAt('E')) }}
       </span>
       <Hand
-        :cards="store.visibleHand('E')"
+        :cards="store.visibleHand(seatAt('E'))"
         position="E"
         :face-down="!store.remainingRevealed"
-        :active="isActive('E')"
+        :active="isActive(seatAt('E'))"
         :clickable="false"
         :lit-cards="store.deal?.litCards ?? []"
-        :show-turn-arrow="showTurnArrow('E')"
-        :play-countdown="store.playCountdownFor('E')"
+        :show-turn-arrow="showTurnArrow(seatAt('E'))"
+        :play-countdown="store.playCountdownFor(seatAt('E'))"
       />
       <CollectedArea
         v-if="isPlaying || store.phase === 'scoring'"
-        :cards="store.collectedCards('E')"
+        :cards="store.collectedCards(seatAt('E'))"
       />
     </div>
 
@@ -478,29 +508,29 @@ function compactLocation(item: {
           v-if="southDisplayLit.length > 0"
           :cards="southDisplayLit"
           :played-cards="playedLit(southDisplayLit)"
-          :auto-cards="seatAutoLit('S')"
+          :auto-cards="seatAutoLit(seatAt('S'))"
           variant="column"
         />
       </div>
 
       <div class="south-main">
-        <div class="seat south" :class="{ active: isActive('S') }">
+        <div class="seat south" :class="{ active: isActive(seatAt('S')) }">
           <Hand
-            :cards="store.visibleHand('S')"
+            :cards="store.visibleHand(seatAt('S'))"
             position="S"
-            :face-down="false"
+            :face-down="store.networkMode && !store.networkSeated"
             :clickable="isClickable('S')"
-            :active="isActive('S')"
+            :active="isActive(seatAt('S'))"
             :selected-card="selectedCard"
             :legal-cards="legalForSouth()"
             :lit-cards="isLighting || isDealing ? [] : (store.deal?.litCards ?? [])"
             :lit-selection="store.humanLightSelection"
             :lighting-mode="isLighting && !store.humanSubmittedLight"
-            :show-turn-arrow="showTurnArrow('S')"
+            :show-turn-arrow="showTurnArrow(seatAt('S'))"
             :recommended-card="store.recommendedCard"
             :recommendation="store.playRecommendation"
             :countdown="showLightCountdown ? store.lightCountdown : null"
-            :play-countdown="store.playCountdownFor('S')"
+            :play-countdown="store.playCountdownFor(seatAt('S'))"
             @card-click="(card) => onCardClick('S', card)"
             @card-confirm="(card) => onCardConfirm('S', card)"
             @card-dblclick="(card) => onCardDoubleClick('S', card)"
@@ -511,7 +541,7 @@ function compactLocation(item: {
       <div class="south-side south-right">
         <CollectedArea
           v-if="isPlaying || store.phase === 'scoring'"
-          :cards="store.collectedCards('S')"
+          :cards="store.collectedCards(seatAt('S'))"
         />
       </div>
 
@@ -529,7 +559,7 @@ function compactLocation(item: {
       >
         <span class="action-selected">本副结算完成</span>
         <el-button
-          v-if="store.canUndoHumanPlay"
+          v-if="store.canUndoHumanPlay && !store.networkMode"
           size="small"
           :title="`可回退 ${store.undoStepsRemaining} 步，直至本副最初状态`"
           @click="store.undoHumanPlay()"
@@ -537,9 +567,15 @@ function compactLocation(item: {
           悔牌{{ store.undoStepsRemaining > 1 ? `（${store.undoStepsRemaining}）` : '' }}
         </el-button>
         <el-button size="small" @click="store.openDealResult()">查看结算</el-button>
-        <el-button type="primary" size="small" @click="store.advanceAfterDeal()">
+        <el-button
+          v-if="!store.networkMode || store.networkIsOwner"
+          type="primary"
+          size="small"
+          @click="store.advanceAfterDeal()"
+        >
           {{ store.nextStepLabel }}
         </el-button>
+        <span v-else class="action-selected">等待房主进入下一副…</span>
       </div>
     </div>
   </div>

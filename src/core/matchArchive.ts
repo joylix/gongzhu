@@ -82,6 +82,8 @@ import {
   type ArchiveMatchInfo,
   type ArchiveRecommendation,
   type ArchiveRound,
+  type ArchiveScope,
+  type ArchiveSelectionInfo,
   type ArchiveSeatSummary,
   type ArchiveSuitSeatView,
   type ArchiveSuitView,
@@ -158,7 +160,8 @@ export interface DeriveMatchArchiveOptions {
 
 export interface BuildMatchArchiveInput
   extends BuildRawMatchArchiveInput,
-    DeriveMatchArchiveOptions {
+    DeriveMatchArchiveOptions,
+    ArchiveSliceOptions {
   includeDerived?: boolean;
   includeEvents?: boolean;
 }
@@ -166,6 +169,21 @@ export interface BuildMatchArchiveInput
 export interface SerializeMatchArchiveOptions {
   includeDerived?: boolean;
   pretty?: boolean;
+}
+
+/** 归档切片选项：用于只导出某一副、某一局或指定局/副。 */
+export interface ArchiveSliceOptions {
+  /** 默认 all。current-deal / current-round 以归档中最后一副/最后一局为当前。 */
+  scope?: ArchiveScope;
+  roundNumber?: number;
+  dealIndex?: number;
+}
+
+export interface SliceMatchArchiveOptions extends ArchiveSliceOptions {
+  /** 默认沿用源归档是否带 derived。 */
+  includeDerived?: boolean;
+  /** 源归档没有 derived 且要求包含时，用这些选项现场推导。 */
+  deriveOptions?: DeriveMatchArchiveOptions;
 }
 
 /* ------------------------------------------------------------------ *
@@ -662,6 +680,135 @@ function buildRawMatchArchive(input: BuildRawMatchArchiveInput): RawMatchArchive
         '所有概率/推荐/关键张推断均属于 derived，可由 raw 重新生成。',
       ],
     },
+  };
+}
+
+/* ------------------------------------------------------------------ *
+ * 子集切片
+ * ------------------------------------------------------------------ */
+
+function sortDeals(deals: ArchiveDeal[]): ArchiveDeal[] {
+  return [...deals].sort(
+    (a, b) => a.order - b.order || a.roundNumber - b.roundNumber || a.index - b.index,
+  );
+}
+
+function selectionLabel(scope: ArchiveScope, deals: ArchiveDeal[]): string {
+  const first = deals[0];
+  if (!first) return '空范围';
+  if (scope === 'all') return '全部局';
+  if (scope === 'current-deal') {
+    return `第 ${first.roundNumber} 局第 ${first.index} 副（当前这副）`;
+  }
+  if (scope === 'current-round') return `第 ${first.roundNumber} 局（当前整局）`;
+  if (scope === 'specific-deal') return `第 ${first.roundNumber} 局第 ${first.index} 副`;
+  return `第 ${first.roundNumber} 局（指定整局）`;
+}
+
+/** 按范围从 raw 中挑选实际导出的副。 */
+function resolveScopeDeals(
+  raw: RawMatchArchive,
+  options: ArchiveSliceOptions,
+): ArchiveDeal[] {
+  const scope = options.scope ?? 'all';
+  const deals = sortDeals(raw.deals);
+  if (scope === 'all') return deals;
+  if (deals.length === 0) return [];
+  if (scope === 'current-deal') return [deals[deals.length - 1]];
+  if (scope === 'current-round') {
+    const roundNumber = deals[deals.length - 1].roundNumber;
+    return deals.filter((deal) => deal.roundNumber === roundNumber);
+  }
+  if (scope === 'specific-deal') {
+    if (options.roundNumber === undefined && options.dealIndex === undefined) return [];
+    return deals.filter(
+      (deal) =>
+        (options.roundNumber === undefined || deal.roundNumber === options.roundNumber) &&
+        (options.dealIndex === undefined || deal.index === options.dealIndex),
+    );
+  }
+  if (scope === 'specific-round') {
+    return options.roundNumber === undefined
+      ? []
+      : deals.filter((deal) => deal.roundNumber === options.roundNumber);
+  }
+  return deals;
+}
+
+function sliceRawArchive(
+  raw: RawMatchArchive,
+  deals: ArchiveDeal[],
+  scope: ArchiveScope,
+): RawMatchArchive {
+  const selected = sortDeals(deals);
+  const selectedIds = new Set(selected.map((deal) => deal.id));
+  const roundNumbers = [...new Set(selected.map((deal) => deal.roundNumber))].sort(
+    (a, b) => a - b,
+  );
+  const rounds: ArchiveRound[] = raw.rounds
+    .filter((round) => roundNumbers.includes(round.number))
+    .map((round) => ({
+      ...round,
+      dealIds: round.dealIds.filter((id) => selectedIds.has(id)),
+    }));
+  const playCount = selected.reduce(
+    (sum, deal) =>
+      sum + deal.tricks.reduce((trickSum, trick) => trickSum + trick.plays.length, 0),
+    0,
+  );
+  const checksum = fnv1a([
+    raw.match.seed,
+    raw.match.format,
+    ...selected.flatMap((deal) => [
+      deal.seed,
+      ...deal.light.litCards,
+      ...deal.tricks.flatMap((trick) =>
+        trick.plays.map((play) => (play.position.charCodeAt(0) << 8) | play.card),
+      ),
+    ]),
+  ]);
+  const label = selectionLabel(scope, selected);
+  return {
+    match: {
+      ...raw.match,
+      dealCount: selected.length,
+      roundCount: rounds.length,
+    },
+    rounds,
+    deals: selected,
+    integrity: {
+      dealSeeds: selected.map((deal) => deal.seed),
+      checksum,
+      playCount,
+      notes: [...raw.integrity.notes, `子集导出：${label}。`],
+    },
+  };
+}
+
+function filterArchiveEvents(
+  events: MatchArchive['events'],
+  deals: ArchiveDeal[],
+  scope: ArchiveScope,
+): MatchArchive['events'] {
+  if (!events) return undefined;
+  if (scope === 'all') return events;
+  const roundNumbers = new Set(deals.map((deal) => deal.roundNumber));
+  const dealKeys = new Set(deals.map((deal) => `${deal.roundNumber}|${deal.index}`));
+  const wholeRound = scope === 'current-round' || scope === 'specific-round';
+  return events.filter((event) => {
+    if (!roundNumbers.has(event.roundNumber)) return false;
+    if (event.dealIndex === null) return wholeRound;
+    return dealKeys.has(`${event.roundNumber}|${event.dealIndex}`);
+  });
+}
+
+function selectionInfo(scope: ArchiveScope, deals: ArchiveDeal[]): ArchiveSelectionInfo | undefined {
+  if (scope === 'all') return undefined;
+  return {
+    scope,
+    roundNumbers: [...new Set(deals.map((deal) => deal.roundNumber))].sort((a, b) => a - b),
+    dealIds: sortDeals(deals).map((deal) => deal.id),
+    label: selectionLabel(scope, sortDeals(deals)),
   };
 }
 
@@ -1499,17 +1646,38 @@ function toRoundRecords(raw: RawMatchArchive): RoundRecord[] {
   }));
 }
 
+function buildPreviousPigCollectorMap(
+  raw: RawMatchArchive,
+  context: RawMatchArchive,
+): Map<string, Position | null> {
+  const byRound = new Map<number, ArchiveDeal[]>();
+  for (const deal of sortDeals(context.deals)) {
+    const list = byRound.get(deal.roundNumber) ?? [];
+    list.push(deal);
+    byRound.set(deal.roundNumber, list);
+  }
+  const map = new Map<string, Position | null>();
+  for (const deal of raw.deals) {
+    const list = byRound.get(deal.roundNumber) ?? [];
+    const index = list.findIndex((item) => item.id === deal.id);
+    map.set(deal.id, index > 0 ? list[index - 1].pigCollector : null);
+  }
+  return map;
+}
+
 function deriveMatchArchive(
   raw: RawMatchArchive,
   options: DeriveMatchArchiveOptions = {},
+  /** 完整的原始归档，用于给子集切片提供同一局之前副的上下文。 */
+  contextRaw: RawMatchArchive = raw,
 ): DerivedMatchArchive {
   const capture = options.capture ?? 'analysis';
-  const lastDealByRound = new Map<number, Position | null>();
-  const roundRecords = toRoundRecords(raw);
+  const previousPigCollectorByDeal = buildPreviousPigCollectorMap(raw, contextRaw);
+  const roundRecords = toRoundRecords(contextRaw);
   const loggedCandidates = buildLoggedCandidateMap(options.events);
   const derivedDeals: DerivedArchiveDeal[] = [];
-  for (const deal of raw.deals) {
-    const previousPigCollector = lastDealByRound.get(deal.roundNumber) ?? null;
+  for (const deal of sortDeals(raw.deals)) {
+    const previousPigCollector = previousPigCollectorByDeal.get(deal.id) ?? null;
     const derived = deriveDeal(
       deal,
       raw.match,
@@ -1519,7 +1687,6 @@ function deriveMatchArchive(
       loggedCandidates,
     );
     derivedDeals.push(derived);
-    lastDealByRound.set(deal.roundNumber, deal.pigCollector);
   }
 
   const featureVersion = MATCH_ARCHIVE_FEATURE_VERSION;
@@ -1664,11 +1831,76 @@ export function regenerateDerived(
   };
 }
 
+/**
+ * 把已有归档裁剪成子集：当前这副、当前整局、指定局/副或指定整局。
+ *
+ * - 原始数据只保留被选中的副，并重算 integrity；
+ * - `includeDerived` 为 false 时丢弃推导数据；
+ * - 源归档没有 derived 但要求包含时，只对选中的副现场推导；
+ * - `scope` 为 all 时保持整盘归档不变。
+ */
+export function sliceMatchArchive(
+  archive: MatchArchive,
+  options: SliceMatchArchiveOptions = {},
+): MatchArchive {
+  const scope = options.scope ?? 'all';
+  const deals = resolveScopeDeals(archive.raw, options);
+  if (deals.length === 0) {
+    throw new Error(
+      scope === 'specific-deal' || scope === 'specific-round'
+        ? `归档中没有第 ${options.roundNumber ?? '?'} 局${scope === 'specific-deal' ? `第 ${options.dealIndex ?? '?'} 副` : ''}`
+        : '归档中没有可导出的副',
+    );
+  }
+  const raw = scope === 'all' ? archive.raw : sliceRawArchive(archive.raw, deals, scope);
+  const includeDerived = options.includeDerived ?? Boolean(archive.derived);
+  let derived: DerivedMatchArchive | undefined;
+  if (includeDerived) {
+    if (archive.derived) {
+      const selectedIds = new Set(deals.map((deal) => deal.id));
+      const derivedDeals = archive.derived.deals.filter((deal) =>
+        selectedIds.has(deal.dealId),
+      );
+      derived = {
+        ...archive.derived,
+        summary: summarizeDecisions(
+          raw,
+          derivedDeals,
+          archive.derived.model.featureVersion,
+        ),
+        deals: derivedDeals,
+      };
+    } else {
+      derived = deriveMatchArchive(
+        raw,
+        { ...options.deriveOptions, events: options.deriveOptions?.events ?? archive.events },
+        archive.raw,
+      );
+    }
+  }
+  return {
+    ...archive,
+    exportedAt: new Date().toISOString(),
+    source: {
+      ...archive.source,
+      derivedModel: derived?.model.analyzer ?? null,
+    },
+    raw,
+    derived,
+    events: filterArchiveEvents(archive.events, deals, scope),
+    selection: scope === 'all' ? archive.selection : selectionInfo(scope, deals),
+  };
+}
+
 export function buildMatchArchive(input: BuildMatchArchiveInput): MatchArchive {
-  const raw = buildRawMatchArchive(input);
+  const fullRaw = buildRawMatchArchive(input);
+  const scope = input.scope ?? 'all';
+  const selectedDeals = resolveScopeDeals(fullRaw, input);
+  const raw =
+    scope === 'all' ? fullRaw : sliceRawArchive(fullRaw, selectedDeals, scope);
   const includeDerived = input.includeDerived ?? true;
   const derived = includeDerived
-    ? deriveMatchArchive(raw, { ...input, events: input.events })
+    ? deriveMatchArchive(raw, { ...input, events: input.events }, fullRaw)
     : undefined;
   return {
     schema: MATCH_ARCHIVE_SCHEMA,
@@ -1680,7 +1912,10 @@ export function buildMatchArchive(input: BuildMatchArchiveInput): MatchArchive {
     },
     raw,
     derived,
-    events: input.includeEvents ? input.events : undefined,
+    events: input.includeEvents
+      ? filterArchiveEvents(input.events, selectedDeals, scope)
+      : undefined,
+    selection: selectionInfo(scope, selectedDeals),
   };
 }
 

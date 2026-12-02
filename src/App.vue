@@ -2,7 +2,9 @@
 import { computed, ref } from 'vue';
 import { formatSigned, scoreSignClass } from './models/game';
 import { useGameStore } from './store/game';
+import { useNetworkStore } from './store/network';
 import StartScreen from './components/StartScreen.vue';
+import NetworkLobby from './components/NetworkLobby.vue';
 import Table from './components/Table.vue';
 import DealResultDialog from './components/DealResultDialog.vue';
 import MatchResultDialog from './components/MatchResultDialog.vue';
@@ -13,6 +15,7 @@ import PersonalLibraryDialog from './components/PersonalLibraryDialog.vue';
 import SituationDialog from './components/SituationDialog.vue';
 
 const store = useGameStore();
+const network = useNetworkStore();
 const rulesVisible = ref(false);
 const lightRulesVisible = ref(false);
 
@@ -30,11 +33,23 @@ const phaseLabel = computed(
 );
 
 function onNewMatch(): void {
+  if (store.networkMode) {
+    network.leaveRoom();
+    return;
+  }
   store.returnToIdle();
 }
 
 function onAutoPilot(value: boolean): void {
   store.setAutoPilot(value);
+}
+
+function onNetwork(): void {
+  network.openLobby();
+}
+
+function onCloseLobby(): void {
+  // 子组件已经调用 closeLobby/leaveRoom。
 }
 </script>
 
@@ -62,17 +77,22 @@ function onAutoPilot(value: boolean): void {
 
       <div class="status">
         <strong>{{ phaseLabel }}</strong>
+        <span v-if="store.networkMode && store.networkRoomId" class="room-badge">房间 {{ store.networkRoomId }}</span>
         <span class="status-sep">·</span>
         {{ store.message }}
       </div>
 
-      <label class="pilot-switch" title="开启后南家也由概率团队策略 AI 操作，用于全机器演示">
+      <label
+        v-if="!store.networkMode"
+        class="pilot-switch"
+        title="开启后南家也由概率团队策略 AI 操作，用于全机器演示"
+      >
         <el-switch :model-value="store.autoPilot" size="small" @update:model-value="onAutoPilot" />
         <span>托管南家</span>
       </label>
 
       <el-button
-        v-if="store.canUndoHumanPlay"
+        v-if="store.canUndoHumanPlay && !store.networkMode"
         size="small"
         :title="`可回退 ${store.undoStepsRemaining} 步，直至本副最初状态`"
         @click="store.undoHumanPlay()"
@@ -84,11 +104,22 @@ function onAutoPilot(value: boolean): void {
       <el-button @click="store.openPersonalLibrary()">学习库</el-button>
       <el-button @click="lightRulesVisible = true">亮牌规则</el-button>
       <el-button @click="rulesVisible = true">规则</el-button>
-      <el-button type="primary" @click="onNewMatch">返回首页</el-button>
+      <el-button type="primary" @click="onNewMatch">
+        {{ store.networkMode ? '退出房间' : '返回首页' }}
+      </el-button>
     </header>
 
     <main class="app-body">
-      <StartScreen v-if="store.phase === 'idle'" @rules="rulesVisible = true" @light-rules="lightRulesVisible = true" />
+      <NetworkLobby
+        v-if="network.lobbyOpen && store.phase === 'idle'"
+        @close="onCloseLobby"
+      />
+      <StartScreen
+        v-else-if="store.phase === 'idle'"
+        @rules="rulesVisible = true"
+        @light-rules="lightRulesVisible = true"
+        @network="onNetwork"
+      />
       <Table v-else />
     </main>
 
@@ -151,6 +182,17 @@ function onAutoPilot(value: boolean): void {
 .status-sep {
   margin: 0 3px;
   color: rgba(234, 245, 238, 0.5);
+}
+.room-badge {
+  margin: 0 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(255, 214, 102, 0.18);
+  border: 1px solid rgba(255, 214, 102, 0.55);
+  color: #ffe19a;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
 }
 .pilot-switch {
   display: flex;

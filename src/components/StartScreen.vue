@@ -5,7 +5,11 @@ import { HEART_A, PIG, SHEEP, TRANSFORMER, cardLabel } from '../models/card';
 import type { MatchFormat } from '../models/game';
 import PlayingCard from './PlayingCard.vue';
 
-const emit = defineEmits<{ (e: 'rules'): void; (e: 'light-rules'): void }>();
+const emit = defineEmits<{
+  (e: 'rules'): void;
+  (e: 'light-rules'): void;
+  (e: 'network'): void;
+}>();
 const store = useGameStore();
 
 const format = ref<MatchFormat>(5);
@@ -71,6 +75,7 @@ function start(): void {
         </div>
         <div class="hero-actions">
           <el-button type="primary" size="large" @click="start">开始对局</el-button>
+          <el-button size="large" @click="emit('network')">联机对战</el-button>
           <el-button size="large" @click="emit('rules')">查看规则</el-button>
           <el-button size="large" @click="emit('light-rules')">亮牌规则管理</el-button>
         </div>
